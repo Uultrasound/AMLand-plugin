@@ -18,7 +18,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 -A "Mozilla/5.0" -o /tmp/amland-src.tar.gz "https://paste.c-net.org/PremiereConjure"
           tar xzf /tmp/amland-src.tar.gz -C .
-          rm -f .github/workflows/import-source.yml diag.txt
+          rm -f diag.txt
           git config user.name "AMLand"
           git config user.email "amland@users.noreply.github.com"
           git add -A
