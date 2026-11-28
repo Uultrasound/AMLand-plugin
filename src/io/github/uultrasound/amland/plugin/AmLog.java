@@ -1,4 +1,4 @@
-package com.amland.plugin;
+package io.github.uultrasound.amland.plugin;
 
 import android.content.ContentValues;
 import android.content.Context;
@@ -130,7 +130,7 @@ public final class AmLog {
         int n = 0;
         for (StackTraceElement e : st) {
             String c = e.getClassName();
-            if (c.startsWith("com.amland.plugin.AmLog")) continue;
+            if (c.startsWith("io.github.uultrasound.amland.plugin.AmLog")) continue;
             sb.append("  at ").append(c).append('#').append(e.getMethodName())
                     .append(':').append(e.getLineNumber()).append('\n');
             if (++n >= depth) break;

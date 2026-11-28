@@ -37,7 +37,7 @@
 2. 下载 Releases 里的 `amland-<version>.zip`（不要解压）。
 3. AM++ →「插件」→ 右上角 `+` → 导入该 zip → 打开「下次启动启用」。
 4. **重启 Apple Music**（AM++ 的插件启用/停用都在宿主重启后生效）。
-5. 如果之前装过旧版 AMLand 插件包，先停用旧版，避免两套 hook 同时改布局。
+5. 0.3.x 测试包的插件 ID 与 1.0.0 不同，AM++ 会当成两个插件；请先在 AM++ 里停用并删除旧的 `com.amland.landscape.plugin`，再导入 1.0.0。
 
 ## 使用
 
@@ -107,7 +107,7 @@ JDK=/path/to/jdk17 SDK=/path/to/android-sdk ./build.sh
 日志导出：插件设置页「导出日志到 Download/amland」，或
 
 ```bash
-adb shell am broadcast -a com.amland.exportlog -p com.apple.android.music
+adb shell am broadcast -a io.github.uultrasound.amland.exportlog -p com.apple.android.music
 adb pull /sdcard/Download/amland/
 ```
 
@@ -116,8 +116,8 @@ adb pull /sdcard/Download/amland/
 调试广播（仅调试构建/已开启调试开关时可用）：
 
 ```bash
-adb shell am broadcast -a com.amland.dump -p com.apple.android.music
-adb shell am broadcast -a com.amland.dbg --es cmd dump -p com.apple.android.music
+adb shell am broadcast -a io.github.uultrasound.amland.dump -p com.apple.android.music
+adb shell am broadcast -a io.github.uultrasound.amland.dbg --es cmd dump -p com.apple.android.music
 ```
 
 ## 已知问题 / Roadmap

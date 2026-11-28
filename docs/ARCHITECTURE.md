@@ -3,7 +3,7 @@
 ## 组成
 
 ```
-src/com/amland/plugin/
+src/io/github/uultrasound/amland/plugin/
 ├── LandscapePlugin.java   # AmppPlugin 入口：onLoad / onStart / onStop / createSettings
 ├── LandscapeCore.java     # 全部业务逻辑
 ├── AmLog.java             # 带环形缓冲的日志 + 导出到 Download/amland

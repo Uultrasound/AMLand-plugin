@@ -1,4 +1,4 @@
-package com.amland.plugin;
+package io.github.uultrasound.amland.plugin;
 
 import android.content.Context;
 import android.graphics.Color;
@@ -10,7 +10,7 @@ import dev.amenhancer.plugin.api.AmppPlugin;
 import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginSettingsSession;
 
-import com.amland.plugin.compat.Env;
+import io.github.uultrasound.amland.plugin.compat.Env;
 
 /** AMLand 横屏功能在 AM++ 插件体系下的入口。 */
 public final class LandscapePlugin extends AmppPlugin {

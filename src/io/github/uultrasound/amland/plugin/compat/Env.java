@@ -1,4 +1,4 @@
-package com.amland.plugin.compat;
+package io.github.uultrasound.amland.plugin.compat;
 
 import android.util.Log;
 
