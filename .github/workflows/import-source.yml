@@ -1,0 +1,26 @@
+name: import-source
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and import source snapshot
+        run: |
+          curl -fL -o /tmp/amland-src.tar.gz "https://aka.doubaocdn.com/s/9ftU2U2nUR"
+          tar xzf /tmp/amland-src.tar.gz -C .
+          rm -f .github/workflows/import-source.yml
+          git config user.name "AMLand"
+          git config user.email "amland@users.noreply.github.com"
+          git add -A
+          git commit -m "source: AMLand 0.3.79 [skip ci]" || true
+          git push origin HEAD:main
