@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Download and import source snapshot
         run: |
-          curl -fsSL --retry 3 -A "Mozilla/5.0" -o /tmp/amland-src.tar.gz "https://paste.c-net.org/PremiereConjure"
+          curl -fsSL --retry 3 -A "Mozilla/5.0" -o /tmp/amland-src.tar.gz "https://paste.c-net.org/TrickyFramed"
           tar xzf /tmp/amland-src.tar.gz -C .
           rm -f diag.txt
           git config user.name "AMLand"
