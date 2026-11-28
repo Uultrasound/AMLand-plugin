@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0（2026-11-29）
+
+- 公开发布基线：插件 ID 改为 `io.github.uultrasound.amland`，Java 包名同步改为 `io.github.uultrasound.amland.plugin`；`versionName` / `versionCode` 重置为 `1.0.0` / `100`。
+- 功能与 0.3.79 相同，本次只做包名与版本号整理。
+- **ID 变了，AM++ 会把 1.0.0 当成另一个插件**：装过 0.3.x 测试包的，先在 AM++ 里停用/删除旧插件，再导入 1.0.0。
+- 调试广播前缀同步改为 `io.github.uultrasound.amland.dump` / `.dbg` / `.exportlog`。
+
 ## 0.3.79（2026-11-29）
 
 本版把横屏队列从「能打开」推进到「可日常使用」，并完成分辨率自适应。

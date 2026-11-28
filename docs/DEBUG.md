@@ -16,7 +16,7 @@ adb logcat -s AMLand AppleMusicEnhancer
 2. 广播：
 
 ```bash
-adb shell am broadcast -a com.amland.exportlog -p com.apple.android.music
+adb shell am broadcast -a io.github.uultrasound.amland.exportlog -p com.apple.android.music
 adb pull /sdcard/Download/amland/
 ```
 
@@ -47,7 +47,7 @@ adb pull /sdcard/Download/amland/
 `LandscapeCore` 内置了一个私有调试广播，只在开发时用：
 
 ```bash
-adb shell am broadcast -a com.amland.dump -p com.apple.android.music
+adb shell am broadcast -a io.github.uultrasound.amland.dump -p com.apple.android.music
 ```
 
 会把当前窗口的 View 层级打到 logcat（递归、最多 1600 节点）。

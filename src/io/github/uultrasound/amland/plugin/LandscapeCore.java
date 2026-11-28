@@ -1,4 +1,4 @@
-package com.amland.plugin;
+package io.github.uultrasound.amland.plugin;
 
 import android.app.Activity;
 import android.content.Context;
@@ -12,9 +12,9 @@ import android.view.View;
 import android.view.ViewParent;
 import android.view.ViewGroup;
 import android.widget.TextView;
-import com.amland.plugin.compat.XC_MethodHook;
-import com.amland.plugin.compat.XposedBridge;
-import com.amland.plugin.compat.XposedHelpers;
+import io.github.uultrasound.amland.plugin.compat.XC_MethodHook;
+import io.github.uultrasound.amland.plugin.compat.XposedBridge;
+import io.github.uultrasound.amland.plugin.compat.XposedHelpers;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -99,7 +99,7 @@ public class LandscapeCore {
             AmLog.i(TAG, "v5.0 loaded");
             try {
                 if (sAppCtx == null) {
-                    sAppCtx = com.amland.plugin.compat.Env.context().getApplication();
+                    sAppCtx = io.github.uultrasound.amland.plugin.compat.Env.context().getApplication();
                     AmLog.i(TAG, "app context from plugin: " + (sAppCtx != null));
                 }
             } catch (Throwable t) {
@@ -107,7 +107,7 @@ public class LandscapeCore {
             }
             startWatcher();
             try {
-                XposedHelpers.findAndHookMethod(Activity.class, "setRequestedOrientation", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.1
+                XposedHelpers.findAndHookMethod(Activity.class, "setRequestedOrientation", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.1
                     protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         if (!LandscapeCore.sRestoring && LandscapeCore.sWant) {
                             Object obj = methodHookParam.args[0];
@@ -123,7 +123,7 @@ public class LandscapeCore {
                 AmLog.e(TAG, "hook setRequestedOrientation FAILED", th);
             }
             try {
-                XposedHelpers.findAndHookMethod(Activity.class, "onCreate", new Object[]{Bundle.class, new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.2
+                XposedHelpers.findAndHookMethod(Activity.class, "onCreate", new Object[]{Bundle.class, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.2
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         Activity activity = (Activity) methodHookParam.thisObject;
                         if (activity == null) {
@@ -151,7 +151,7 @@ public class LandscapeCore {
                         }, 300L);
                     }
                 }});
-                XposedHelpers.findAndHookMethod(Activity.class, "onResume", new Object[]{new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.3
+                XposedHelpers.findAndHookMethod(Activity.class, "onResume", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.3
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         Activity activity = (Activity) methodHookParam.thisObject;
                         if (activity == null) {
@@ -170,7 +170,7 @@ public class LandscapeCore {
                         }
                     }
                 }});
-                XposedHelpers.findAndHookMethod(Activity.class, "onStop", new Object[]{new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.4
+                XposedHelpers.findAndHookMethod(Activity.class, "onStop", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.4
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         boolean z;
                         Activity activity = (Activity) methodHookParam.thisObject;
@@ -218,7 +218,7 @@ public class LandscapeCore {
                     if (Modifier.isPublic(method.getModifiers()) || Modifier.isProtected(method.getModifiers())) {
                         Class<?>[] parameterTypes = method.getParameterTypes();
                         if (parameterTypes.length == 1 && parameterTypes[0] == Integer.TYPE && method.getReturnType() == Void.TYPE) {
-                            XposedBridge.hookMethod(method, new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.5
+                            XposedBridge.hookMethod(method, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.5
                                 protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                                     LandscapeCore.onSheetCall(methodHookParam);
                                 }
@@ -232,7 +232,7 @@ public class LandscapeCore {
                 AmLog.e(TAG, "hook player sheet FAILED", th3);
             }
             try {
-                XposedHelpers.findAndHookMethod(SHEET_CLASS, classLoader, "onViewCreated", new Object[]{View.class, Bundle.class, new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.6
+                XposedHelpers.findAndHookMethod(SHEET_CLASS, classLoader, "onViewCreated", new Object[]{View.class, Bundle.class, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.6
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         int readState = LandscapeCore.readState(LandscapeCore.findBehavior(LandscapeCore.activityOf(methodHookParam.thisObject)));
                         boolean z = readState == LandscapeCore.SHEET_EXPANDED || readState == -1;
@@ -247,7 +247,7 @@ public class LandscapeCore {
                 AmLog.e(TAG, "hook action sheet FAILED", th4);
             }
             try {
-                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemCount", new Object[]{new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.7
+                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemCount", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.7
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         if (methodHookParam.thisObject != LandscapeCore.sSource || LandscapeCore.sRowItem == null) {
                             return;
@@ -262,7 +262,7 @@ public class LandscapeCore {
                         }
                     }
                 }});
-                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemAtIndex", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: com.amland.landscape.LandscapeCore.8
+                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemAtIndex", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.8
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         if (methodHookParam.thisObject != LandscapeCore.sSource || LandscapeCore.sRowItem == null || LandscapeCore.sOriginalCount < 0) {
                             return;
@@ -561,7 +561,7 @@ public class LandscapeCore {
         if (sHandler == null) {
             sHandler = new Handler(Looper.getMainLooper());
         }
-        sHandler.postDelayed(new Runnable() { // from class: com.amland.landscape.LandscapeCore.9
+        sHandler.postDelayed(new Runnable() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.9
             @Override // java.lang.Runnable
             public void run() {
                 try {
@@ -1790,8 +1790,8 @@ public class LandscapeCore {
             java.lang.reflect.Method m = View.class.getDeclaredMethod("setLayoutParams",
                     android.view.ViewGroup.LayoutParams.class);
             m.setAccessible(true);
-            com.amland.plugin.compat.XposedBridge.hookMethod(m,
-                    new com.amland.plugin.compat.XC_MethodHook() {
+            io.github.uultrasound.amland.plugin.compat.XposedBridge.hookMethod(m,
+                    new io.github.uultrasound.amland.plugin.compat.XC_MethodHook() {
                         protected void beforeHookedMethod(MethodHookParam p) {
                             try {
                                 if (!sWide) return;
@@ -2852,14 +2852,14 @@ public class LandscapeCore {
         Context ctx = sAppCtx;
         if (ctx == null || sDebugRegistered) return;
         try {
-            android.content.IntentFilter flt = new android.content.IntentFilter("com.amland.dump");
-            flt.addAction("com.amland.exportlog");
-            flt.addAction("com.amland.dbg");
+            android.content.IntentFilter flt = new android.content.IntentFilter("io.github.uultrasound.amland.dump");
+            flt.addAction("io.github.uultrasound.amland.exportlog");
+            flt.addAction("io.github.uultrasound.amland.dbg");
             ctx.registerReceiver(new android.content.BroadcastReceiver() {
                 public void onReceive(Context c, android.content.Intent i) {
                     try {
-                        if ("com.amland.exportlog".equals(i.getAction())) { AmLog.export(c); return; }
-                        if ("com.amland.dbg".equals(i.getAction())) { dbgCmd(i.getStringExtra("cmd")); return; }
+                        if ("io.github.uultrasound.amland.exportlog".equals(i.getAction())) { AmLog.export(c); return; }
+                        if ("io.github.uultrasound.amland.dbg".equals(i.getAction())) { dbgCmd(i.getStringExtra("cmd")); return; }
                         dumpDecor("broadcast");
                     } catch (Throwable t) {
                         AmLog.e(TAG, "dumpDecor FAILED", t);
@@ -4359,13 +4359,13 @@ public class LandscapeCore {
     private static void hookClick(final View view, final Object obj) {
         final Handler handler = new Handler(Looper.getMainLooper());
         final int[] iArr = {0};
-        handler.post(new Runnable() { // from class: com.amland.landscape.LandscapeCore.11
+        handler.post(new Runnable() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.11
             @Override // java.lang.Runnable
             public void run() {
                 try {
                     View findRowItem = LandscapeCore.findRowItem(view);
                     if (findRowItem != null) {
-                        findRowItem.setOnClickListener(new View.OnClickListener() { // from class: com.amland.landscape.LandscapeCore.11.1
+                        findRowItem.setOnClickListener(new View.OnClickListener() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.11.1
                             @Override // android.view.View.OnClickListener
                             public void onClick(View view2) {
                                 LandscapeCore.toggle(obj, view2.getContext());
