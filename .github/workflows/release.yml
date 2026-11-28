@@ -1,0 +1,26 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download plugin zip
+        run: |
+          mkdir -p dist
+          curl -fsSL --retry 3 -A "Mozilla/5.0" -o dist/amland-0.3.79.zip "https://paste.c-net.org/HomeworkStubs"
+          ls -l dist/amland-0.3.79.zip
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v0.3.79 dist/amland-0.3.79.zip --title "AMLand 0.3.79" --notes "横屏队列、分辨率自适应与稳定性修复。安装方式见 README。"
