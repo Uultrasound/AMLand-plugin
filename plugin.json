@@ -1,0 +1,12 @@
+{
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "id": "com.amland.landscape.plugin",
+  "name": "AMLand 横屏",
+  "author": "AMLand",
+  "versionName": "0.3.79",
+  "versionCode": 88,
+  "entryClass": "com.amland.plugin.LandscapePlugin",
+  "minAndroidApi": 26,
+  "description": "把 AMLand 的播放页横屏开关搬进 AM++ 插件：竖屏播放页三点菜单里注入「横屏模式」，点开切横屏，离开播放页自动竖屏；横屏队列页按 iPad 双栏摆放（左栏播放页、右栏队列）。"
+}

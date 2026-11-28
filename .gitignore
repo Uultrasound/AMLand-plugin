@@ -1,0 +1,17 @@
+# build output
+/out/
+/build/
+/dist/
+/lib/
+
+# AM++ plugin-api 缓存
+/.cache/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# misc
+.DS_Store
+*.log
