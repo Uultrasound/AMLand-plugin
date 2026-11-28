@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Download and import source snapshot
         run: |
-          curl -fL -o /tmp/amland-src.tar.gz "https://aka.doubaocdn.com/s/9ftU2U2nUR"
+          curl -fL --retry 3 -A "Mozilla/5.0" -o /tmp/amland-src.tar.gz "https://p26-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/671f3b155b89475cb6d640fe41f72f32.gz?lk3s=8e244e95&rcl=20261129012450AA7EE44B55996324562B&rrcfp=cb23d0ed&x-expires=1796492003&x-signature=kvhsL2Y4bQzE8Joac7VPfQnopcI%3D"
           tar xzf /tmp/amland-src.tar.gz -C .
           rm -f .github/workflows/import-source.yml
           git config user.name "AMLand"
