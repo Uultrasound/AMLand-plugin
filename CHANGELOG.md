@@ -39,8 +39,6 @@
 
 ## 0.3.7
 
-0.3.7
-
 - 0.3.6 的列根查找停得太早（只到 `recycler_view_gradients` 的父级，那只是歌词列内部的一个 ConstraintLayout），底色依旧压在上面。
 - 改为「一直向上，直到上一级已经包含队列面板（即 `player_root`）为止」，此时拿到的是歌词列真正的外层 FrameLayout，整根 INVISIBLE，连底色一起消失；退出时还原。
 - 新增一次性 `player_root children=[...]` 日志（顺序 + 可见性 + alpha + 窗口坐标），用来确认到底是谁绘制在 host 之后。
@@ -141,7 +139,7 @@
 
 ## 0.2.0
 
-- 从 LSPosed 模块迁移为 AM++ 插件：新增 `compat` 兼容层与 `LandscapePlugin` 入口，`LandscapeCore` 保留原逻辑。
+- 重构为 AM++ 插件形态：新增 `compat` 兼容层与 `LandscapePlugin` 入口，`LandscapeCore` 保留原逻辑。
 
 ## 0.1.0
 
