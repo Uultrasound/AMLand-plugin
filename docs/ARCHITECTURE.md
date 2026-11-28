@@ -5,16 +5,16 @@
 ```
 src/com/amland/plugin/
 ├── LandscapePlugin.java   # AmppPlugin 入口：onLoad / onStart / onStop / createSettings
-├── LandscapeCore.java     # 全部业务逻辑（由 LSPosed 版 MainHook 机械移植）
+├── LandscapeCore.java     # 全部业务逻辑
 ├── AmLog.java             # 带环形缓冲的日志 + 导出到 Download/amland
-└── compat/                # Xposed -> AM++ PluginHooks 的兼容垫片
+└── compat/                # Xposed 风格 API -> AM++ PluginHooks 的兼容垫片
     ├── Env.java           # 持有 PluginContext / PluginHooks / ClassLoader，注册与回收 hook
     ├── XC_MethodHook.java # 与 Xposed 同形的 before/after 回调
     ├── XposedBridge.java  # hookMethod
     └── XposedHelpers.java # findClass / findAndHookMethod / callMethod / newInstance / 字段读写
 ```
 
-`compat` 是刻意的：原 LSPosed 版是 1600 行紧密耦合的 hook 代码，重写风险高，用一层薄垫片把 `PluginHooks.hook()` 伪装成 Xposed API，可以让旧逻辑原样跑，行为可对照验证。
+`compat` 是刻意的：全部业务逻辑集中在 `LandscapeCore`，重写风险高；用一层薄垫片把 `PluginHooks.hook()` 伪装成 Xposed 风格 API，可以让已有逻辑原样跑，行为可对照验证。
 
 ## 关键 hook 点
 

@@ -2,7 +2,7 @@
 
 给 Apple Music 安卓版补上「播放页横屏」：竖屏播放页的三点菜单里多一项 **横屏模式**，打开后播放页转成横屏，歌词按新的视口重新排布；点右下「队列」时，右栏切成 iPad 风格的双栏播放队列。离开播放页（收起面板 / 返回列表）自动转回竖屏。
 
-这是 **AM++（[Zennmn/AM-plus-plus](https://github.com/Zennmn/AM-plus-plus)）插件**，不是 LSPosed 模块。原先的 Xposed 版本已经把全部逻辑搬进插件，LSPosed 版可以停用。
+这是 **AM++（[Zennmn/AM-plus-plus](https://github.com/Zennmn/AM-plus-plus)）插件**，通过 AM++ 的插件 SDK 注入，不需要额外的框架。
 
 ## 功能
 
@@ -37,7 +37,7 @@
 2. 下载 Releases 里的 `amland-<version>.zip`（不要解压）。
 3. AM++ →「插件」→ 右上角 `+` → 导入该 zip → 打开「下次启动启用」。
 4. **重启 Apple Music**（AM++ 的插件启用/停用都在宿主重启后生效）。
-5. 如果之前装过 LSPosed 版 AMLand，请在 LSPosed 里把它的作用域关掉，避免两套 hook 同时改布局。
+5. 如果之前装过旧版 AMLand 插件包，先停用旧版，避免两套 hook 同时改布局。
 
 ## 使用
 
@@ -68,7 +68,7 @@ JDK=/path/to/jdk17 SDK=/path/to/android-sdk ./build.sh
 ## 工作原理
 
 - 插件入口 `LandscapePlugin`（`AmppPlugin` 子类），在 `onLoad` 里拿到宿主 `ClassLoader`，把全部 hook 注册进 AM++ 的 `PluginHooks`。
-- `compat/` 是一层极薄的 Xposed 兼容垫片：把 `XposedHelpers.findAndHookMethod / callMethod / newInstance`、`XposedBridge.hookMethod`、`XC_MethodHook` 映射到 `PluginHooks.hook(...)`，让原 LSPosed 版的 hook 逻辑可以原样复用。
+- `compat/` 是一层极薄的 API 兼容垫片：把 `XposedHelpers.findAndHookMethod / callMethod / newInstance`、`XposedBridge.hookMethod`、`XC_MethodHook` 映射到 `PluginHooks.hook(...)`，让已有的 hook 逻辑可以原样复用。
 - 播放页判定用 `BottomSheetBehavior` 的状态字段（`n0`）：`3` 展开=播放页，`4/5` 收起/隐藏=离开。
 - 横屏由 `Activity.setRequestedOrientation(SCREEN_ORIENTATION_LANDSCAPE)` 驱动；`sWant` 期间拦截宿主把方向改回竖屏的调用。
 - 队列面板走 AM 自己的 `QUEUE` pane：插件定位 `queue_main_content` 的 RecyclerView，按左栏实际宽度把它停靠到右栏，并隐藏歌词列根，避免 AM 的底色覆盖队列行。
