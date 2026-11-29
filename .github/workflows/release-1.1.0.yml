@@ -13,16 +13,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Apply 1.1.0 metadata
+      - name: Apply version bump
         run: |
-          curl -fsSL 'https://aka.doubaocdn.com/s/TJqrtR3kB3' -o /tmp/amland-release.tgz
-          tar -xzf /tmp/amland-release.tgz
-          git reset --soft 695963c84f1cb6e4e178a5f00bb0a8687a0abf58
+          set -e
+          sed -i 's/"versionName": "1.0.44"/"versionName": "1.1.0"/; s/"versionCode": 144/"versionCode": 1100/' plugin.json
+          sed -i '0,/^## 1.0.44$/s//## 1.1.0/' CHANGELOG.md
+          sed -i '/^## 1.1.0$/a - 版本号升级到 1.1.0（versionCode 1100，高于 1.0.44 的 144，可直接覆盖安装）；功能与 1.0.44 一致。' CHANGELOG.md
           git rm --quiet .github/workflows/release-1.1.0.yml
-          git add plugin.json CHANGELOG.md
           git config user.name 'Uultrasound'
           git config user.email '362377613+Uultrasound@users.noreply.github.com'
+          git add plugin.json CHANGELOG.md
           git commit -m '1.1.0: bump plugin version to 1.1.0' -m 'plugin.json: versionName 1.1.0, versionCode 1100（高于 1.0.44 的 144，可直接覆盖安装）' -m 'CHANGELOG.md: 顶部改为 1.1.0，记录本次版本号升级；功能与 1.0.44 一致' -m '代码无改动；产物 dist/amland-1.1.0.zip'
-          git push --force origin main
+          git push origin main
