@@ -96,7 +96,7 @@ public class LandscapeCore {
 
     static void init(final String pkg, final ClassLoader classLoader) throws Exception {
         if (TARGET_PKG.equals(pkg)) {
-            AmLog.i(TAG, "v5.0 loaded");
+            AmLog.i(TAG, "AMLand core loaded");
             try {
                 if (sAppCtx == null) {
                     sAppCtx = io.github.uultrasound.amland.plugin.compat.Env.context().getApplication();
@@ -629,6 +629,7 @@ public class LandscapeCore {
 
     private static void resetLyrics(Activity a) {
         try {
+            tuneAudioBadge(a, false);
             View rc = id(a, "lyrics_main_content");
             boolean had = false;
             if (rc != null) {
@@ -645,15 +646,228 @@ public class LandscapeCore {
         }
     }
 
+    /** 歌词列所在的右栏根。AM++ 切回 SONG 时有时只把 lyricsExpanded 置回 true，
+     *  却没有重跑 paneMotion，右栏根会停在 INVISIBLE/alpha=0，歌词按钮却仍是选中态。 */
+    private static View lyricsPaneRoot(View lyrics) {
+        View child = lyrics;
+        View v = lyrics;
+        for (int i = 0; v != null && i < 12; i++) {
+            android.view.ViewParent p = v.getParent();
+            if (!(p instanceof View)) break;
+            View pv = (View) p;
+            if ("player_root".equals(idName(pv))) return child;
+            child = v;
+            v = pv;
+        }
+        return null;
+    }
+
+    private static Boolean amppLyricsExpanded() {
+        try {
+            Class<?> c = Class.forName(
+                    "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
+            Object inst = c.getField("INSTANCE").get(null);
+            java.lang.reflect.Field sf = c.getDeclaredField("sessions");
+            sf.setAccessible(true);
+            Object map = sf.get(inst);
+            if (!(map instanceof java.util.Map)) return null;
+            Boolean fallback = null;
+            for (Object session : ((java.util.Map<?, ?>) map).values()) {
+                if (session == null) continue;
+                java.lang.reflect.Field le = session.getClass().getDeclaredField("lyricsExpanded");
+                le.setAccessible(true);
+                boolean v = le.getBoolean(session);
+                // 优先取当前挂在窗口上的活动 session；sessions 里可能混着已经失活的 fragment，
+                // 不能因为其中随便一个 true 就把用户收起的歌词判成展开。
+                if (sessionAttached(session)) return Boolean.valueOf(v);
+                if (fallback == null) fallback = Boolean.valueOf(v);
+            }
+            return fallback;
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    private static boolean sessionAttached(Object session) {
+        try {
+            java.lang.reflect.Field rf = session.getClass().getDeclaredField("root");
+            rf.setAccessible(true);
+            Object root = rf.get(session);
+            return root instanceof View && ((View) root).isAttachedToWindow();
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /** 让 AM++ 按它自己的 paneMotion 重算左右栏位置和右栏可见性。 */
+    private static boolean amppApplyLyricsPresentation() {
+        try {
+            Class<?> c = Class.forName(
+                    "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
+            Object inst = c.getField("INSTANCE").get(null);
+            java.lang.reflect.Field sf = c.getDeclaredField("sessions");
+            sf.setAccessible(true);
+            Object map = sf.get(inst);
+            if (!(map instanceof java.util.Map)) return false;
+            Object first = null;
+            for (Object session : ((java.util.Map<?, ?>) map).values()) {
+                if (session == null) continue;
+                if (first == null) first = session;
+                if (!sessionAttached(session)) continue;
+                java.lang.reflect.Field cf = session.getClass().getDeclaredField("controller");
+                cf.setAccessible(true);
+                Object controller = cf.get(session);
+                Object paneObj = paneValueOf(session, controller);
+                String paneName = paneObj instanceof Enum ? ((Enum<?>) paneObj).name() : null;
+                if (!"SONG".equals(paneName)) {
+                    AmLog.i(TAG, "ampp applyPanePresentation skipped pane=" + paneName);
+                    return false;
+                }
+                java.lang.reflect.Method m = session.getClass()
+                        .getDeclaredMethod("applyPanePresentation", Boolean.TYPE);
+                m.setAccessible(true);
+                m.invoke(session, Boolean.FALSE);
+                AmLog.i(TAG, "ampp applyPanePresentation ok");
+                return true;
+            }
+            if (first != null) {
+                java.lang.reflect.Field cf = first.getClass().getDeclaredField("controller");
+                cf.setAccessible(true);
+                Object controller = cf.get(first);
+                Object paneObj = paneValueOf(first, controller);
+                String paneName = paneObj instanceof Enum ? ((Enum<?>) paneObj).name() : null;
+                if (!"SONG".equals(paneName)) {
+                    AmLog.i(TAG, "ampp applyPanePresentation skipped pane=" + paneName);
+                    return false;
+                }
+                java.lang.reflect.Method m = first.getClass()
+                        .getDeclaredMethod("applyPanePresentation", Boolean.TYPE);
+                m.setAccessible(true);
+                m.invoke(first, Boolean.FALSE);
+                AmLog.i(TAG, "ampp applyPanePresentation ok (fallback)");
+                return true;
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ampp applyPanePresentation FAILED", t);
+        }
+        return false;
+    }
+
+    private static long sLastLyricsRepairAt = -1L;
+
+    /** 修复「歌词按钮选中但右栏空」：只在歌词应展开时动手，用户主动收起时保持收起。 */
+    private static void repairLandscapeLyrics(Activity a, String why) {
+        if (sIpqOn) return;
+        View lyr = id(a, "lyrics_main_content");
+        if (lyr == null) return;
+        View pane = lyricsPaneRoot(lyr);
+        boolean paneHidden = pane != null && (pane.getVisibility() != View.VISIBLE
+                || pane.getAlpha() < 0.99f);
+        boolean lyricsHidden = lyr.getVisibility() != View.VISIBLE || lyr.getAlpha() < 0.99f;
+        if (!paneHidden && !lyricsHidden) return;
+        Boolean expanded = amppLyricsExpanded();
+        if (expanded != null && !expanded.booleanValue()) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (sLastLyricsRepairAt > 0 && now - sLastLyricsRepairAt < 600L) return;
+        sLastLyricsRepairAt = now;
+        boolean applied = amppApplyLyricsPresentation();
+        AmLog.i(TAG, "lyrics repair(" + why + ") expanded=" + expanded + " apply=" + applied);
+        // AM++ 不在/反射失败时的兜底：至少把歌词列本身和它的根恢复绘制。
+        View host = id(a, "player_fragments_host");
+        if (host != null && host.getTranslationX() != 0f) {
+            host.animate().cancel();
+            host.setTranslationX(0f);
+        }
+        View pane2 = lyricsPaneRoot(lyr);
+        if (pane2 != null) {
+            if (pane2.getTranslationX() != 0f) {
+                pane2.animate().cancel();
+                pane2.setTranslationX(0f);
+            }
+            if (pane2.getVisibility() != View.VISIBLE) pane2.setVisibility(View.VISIBLE);
+            if (pane2.getAlpha() < 1f) {
+                pane2.animate().cancel();
+                pane2.setAlpha(1f);
+            }
+        }
+        if (lyr.getVisibility() != View.VISIBLE) lyr.setVisibility(View.VISIBLE);
+        if (lyr.getAlpha() < 1f) lyr.setAlpha(1f);
+    }
+
+    private static long sLastLyricBlurSweepAt = 0L;
+    private static java.lang.reflect.Method sGetRenderEffect;
+    private static java.lang.reflect.Method sSetRenderEffect;
+    private static boolean sRenderEffectApiTried = false;
+
+    /** AM++ 的「双向歌词模糊」会给原生歌词行写 RenderEffect。偶发情况下它的 runtime
+     *  在设置关闭后仍把 effect 留在 View 上；AMLand 不生成模糊，但作为横屏宿主可以做一层兜底：
+     *  每秒扫一次歌词容器，发现 RenderEffect 就清掉，并打日志确认是谁留下的。 */
+    private static void sweepLyricBlurIfNeeded(Activity a) {
+        if (a == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastLyricBlurSweepAt < 500L) return;
+        sLastLyricBlurSweepAt = now;
+        try {
+            View lyrics = id(a, "lyrics_main_content");
+            if (lyrics == null) return;
+            int n = clearLyricRenderEffects(lyrics, 0);
+            if (n > 0) AmLog.i(TAG, "lyrics blur cleared n=" + n);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "lyrics blur sweep FAILED", t);
+        }
+    }
+
+    private static int clearLyricRenderEffects(View v, int depth) {
+        if (v == null || depth > 12) return 0;
+        int n = 0;
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            try {
+                if (!sRenderEffectApiTried) {
+                    sRenderEffectApiTried = true;
+                    sGetRenderEffect = View.class.getMethod("getRenderEffect");
+                    sSetRenderEffect = View.class.getMethod("setRenderEffect",
+                            Class.forName("android.graphics.RenderEffect"));
+                }
+                if (sGetRenderEffect != null && sGetRenderEffect.invoke(v) != null) {
+                    if (sSetRenderEffect != null) sSetRenderEffect.invoke(v, new Object[]{null});
+                    n++;
+                }
+            } catch (Throwable ignore) {}
+        }
+        if (v instanceof TextView) {
+            try {
+                android.graphics.Paint p = ((TextView) v).getPaint();
+                if (p != null && p.getMaskFilter() != null) {
+                    p.setMaskFilter(null);
+                    n++;
+                }
+            } catch (Throwable ignore) {}
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                n += clearLyricRenderEffects(g.getChildAt(i), depth + 1);
+            }
+        }
+        return n;
+    }
+
     private static void uiTweak(Activity a) {
         try {
             boolean land = a.getResources().getConfiguration().orientation
                     == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+            tuneAudioBadge(a, land);
+            tuneLandscapeSpacing(a, land);
+            ensureNativeQueueLeftPane(a, land);
+            styleNativeQueueMaterial(a, land);
             if (!land) {
                 restoreQueuePanel();
                 resetLyrics(a);
                 return;
             }
+            if (!sIpqOn) normalizeBottomButtons();
+            if (!sIpqOn) sweepLyricBlurIfNeeded(a);
+            // 1.0.23：预热方案在 AM 7.0.3 上被 R8 混淆的 FragmentTransaction 卡住，按约定撤回，恢复 1.0.19 行为。
+            repairLandscapeLyrics(a, "tick");
             View rc = id(a, "lyrics_main_content");
             View art = id(a, "artwork_container");
             if (rc == null || art == null) return;
@@ -702,6 +916,356 @@ public class LandscapeCore {
             }
         } catch (Throwable t) {
             AmLog.e(TAG, "uiTweak FAILED", t);
+        }
+    }
+
+    /** 横屏左栏比竖屏窄得多，「无损」徽标按原尺寸会顶到时间轴。
+     *  这里只缩绘制、不动布局，竖屏恢复 1.0。 */
+    private static final float BADGE_LAND_SCALE = 0.82f;
+    private static boolean sBadgeScaled;
+
+    /** 1080p 机型按屏宽再收一点，避免「无损」相对屏幕显得过大；2772 宽保持 0.82。 */
+    private static float badgeLandScale(Activity a) {
+        try {
+            int sw = a.getResources().getDisplayMetrics().widthPixels;
+            if (sw > 0 && sw < 2772) {
+                return Math.max(0.68f, BADGE_LAND_SCALE * sw / 2772f);
+            }
+        } catch (Throwable ignore) {}
+        return BADGE_LAND_SCALE;
+    }
+
+    private static void tuneAudioBadge(Activity a, boolean land) {
+        try {
+            View badge = id(a, "audio_badge_with_text");
+            if (badge == null) return;
+            float want = land ? badgeLandScale(a) : 1f;
+            if (Math.abs(badge.getScaleX() - want) > 0.01f
+                    || Math.abs(badge.getScaleY() - want) > 0.01f) {
+                badge.setScaleX(want);
+                badge.setScaleY(want);
+                if (land != sBadgeScaled) {
+                    sBadgeScaled = land;
+                    AmLog.i(TAG, "badge scale " + want + " land=" + land
+                            + " w=" + badge.getWidth() + " h=" + badge.getHeight());
+                }
+            }
+        } catch (Throwable t) {
+        }
+    }
+
+    /** 横屏左栏底部留白偏紧：播放控制整体下移，音量条再下移；
+     *  播放行单独再下移一点，拉开与上方「无损」徽标的距离。 */
+    private static final float LAND_CONTROLS_DY_DP = 16f;
+    private static final float LAND_VOLUME_DY_DP = 30f;
+    private static final float LAND_PLAY_ROW_DY_DP = 8f;
+
+    private static void tuneLandscapeSpacing(Activity a, boolean land) {
+        try {
+            View dec = a == null ? null : a.getWindow().getDecorView();
+            if (dec == null) return;
+            int screenW = dec.getWidth() > 0 ? dec.getWidth()
+                    : a.getResources().getDisplayMetrics().widthPixels;
+            int screenH = dec.getHeight() > 0 ? dec.getHeight()
+                    : a.getResources().getDisplayMetrics().heightPixels;
+            java.util.ArrayList<View> all = new java.util.ArrayList<View>();
+            collectViews(dec, all);
+            View controls = null;
+            View playerControls = null;
+            View volume = null;
+            for (int i = 0; i < all.size(); i++) {
+                View v = all.get(i);
+                int[] p = inWin(v);
+                if (p[0] < 0 || p[0] >= screenW / 2) continue;
+                if (controls == null && "controls".equals(idName(v)) && v.getWidth() > 200) {
+                    controls = v;
+                }
+                if (playerControls == null && "player_controls".equals(idName(v)) && v.getWidth() > 200) {
+                    playerControls = v;
+                }
+                if (volume == null && "IosVolumeSliderView".equals(v.getClass().getSimpleName())
+                        && v.getWidth() > 100) {
+                    volume = v;
+                }
+            }
+            // 队列关闭时左栏可能没有 #controls 包裹层，直接只有 #player_controls；
+            // 1.0.9 就是漏了这种布局，导致随机/循环动了、中间三个反而没动。
+            View controlHost = controls != null ? controls : playerControls;
+            float d = a.getResources().getDisplayMetrics().density;
+            float controlDy = land ? LAND_CONTROLS_DY_DP * d : 0f;
+            float volumeDy = land ? LAND_VOLUME_DY_DP * d : 0f;
+            float rowDy = land ? LAND_PLAY_ROW_DY_DP * d : 0f;
+            float modeDy = land ? (LAND_CONTROLS_DY_DP + LAND_PLAY_ROW_DY_DP) * d : 0f;
+            // 固定 dp 下移在 520dpi / 1280 高的 K80U 上会把音量条压到距底边 6px。
+            // 按音量条的实际底边反推一个全局上移量，整块底部组件一起抬，
+            // 保持进度、无损徽标、播放行、音量条之间的相对间距不变。
+            float bottomShift = 0f;
+            if (land && volume != null) {
+                int[] vp = inWin(volume);
+                float currentVolumeDy = volume.getTranslationY();
+                float baseBottom = vp[1] + volume.getHeight() - currentVolumeDy;
+                float safeBottom = Math.max(36f, 12f * d);
+                float allowedVolumeDy = screenH - safeBottom - baseBottom;
+                if (allowedVolumeDy < volumeDy) {
+                    bottomShift = Math.max(allowedVolumeDy - volumeDy, -48f * d);
+                    controlDy += bottomShift;
+                    volumeDy += bottomShift;
+                    rowDy += bottomShift;
+                    modeDy += bottomShift;
+                    if (Math.abs(bottomShift) > 1f) {
+                        AmLog.i(TAG, "bottom safe shift=" + bottomShift
+                                + " screenH=" + screenH + " baseBottom=" + baseBottom
+                                + " safe=" + safeBottom + " volBottom=" + (vp[1] + volume.getHeight()));
+                    }
+                }
+            }
+            // K80U 这类 1280 高 / 520dpi 的机器，全局 bottomShift 把播放行一起往上顶，
+            // 播放键顶到「无损 / Dolby Atmos」下沿（实测 badge bottom=1053、play top=1047）。
+            // 同时播放行比下面随机/循环那一行高 33px，完全没对齐。这里只把播放/上一首/下一首
+            // 这组小按钮再下移 10dp，让它和随机/循环同心中线，且与徽标拉开约 26px。
+            if (land && screenH >= 1200 && d >= 3.0f) {
+                rowDy += 10f * d;
+            }
+            if (controlHost != null) {
+                if (Math.abs(controlHost.getTranslationY() - controlDy) > 0.5f) {
+                    controlHost.setTranslationY(controlDy);
+                }
+            }
+            if (volume != null) {
+                if (Math.abs(volume.getTranslationY() - volumeDy) > 0.5f) {
+                    volume.setTranslationY(volumeDy);
+                }
+            }
+            tunePlayRow(a, controlHost, rowDy, d);
+            tuneModeButtons(all, screenW, modeDy, d);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "tuneLandscapeSpacing FAILED", t);
+        }
+    }
+
+
+    /** 播放/上一首/下一首/随机/循环这一行是 #player_controls 的直接子 View，
+     *  不是同一个容器；按同一 top 行成组下移，避免只动 play_pause 导致按钮错位。 */
+    private static void tunePlayRow(Activity a, View controls, float rowDy, float density) {
+        if (a == null || controls == null) return;
+        try {
+            int pid = a.getResources().getIdentifier("play_pause", "id", a.getPackageName());
+            View play = pid == 0 ? null : controls.findViewById(pid);
+            if (play == null || !(play.getParent() instanceof ViewGroup)) return;
+            ViewGroup parent = (ViewGroup) play.getParent();
+            int beaconTop = play.getTop();
+            int rowBand = (int) (12 * density);
+            int maxSize = (int) (80 * density);
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                View ch = parent.getChildAt(i);
+                if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+                if (ch.getWidth() > maxSize || ch.getHeight() > maxSize) continue;
+                if (Math.abs(ch.getTop() - beaconTop) > rowBand) continue;
+                if (Math.abs(ch.getTranslationY() - rowDy) > 0.5f) {
+                    ch.setTranslationY(rowDy);
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "tunePlayRow FAILED", t);
+        }
+    }
+
+    /** 原生队列在左右各有一份 queue_main_content；findViewById 会先命中左栏隐藏副本。
+     *  这里按 isShown + 屏幕右半区筛，拿到真正显示的右栏列表。 */
+    private static View findRightQueue(Activity a, boolean requireShown) {
+        if (a == null) return null;
+        View root = a.getWindow().getDecorView();
+        java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
+        collectByIdName(root, "queue_main_content", hits);
+        int screenW = a.getResources().getDisplayMetrics().widthPixels;
+        for (int i = 0; i < hits.size(); i++) {
+            View v = hits.get(i);
+            if (v == null || v.getWidth() < 200) continue;
+            if (requireShown && !v.isShown()) continue;
+            int[] p = inWin(v);
+            if (p[0] > screenW / 3) return v;
+        }
+        return null;
+    }
+
+    private static void collectByIdName(View v, String name, java.util.List<View> out) {
+        if (v == null) return;
+        if (name.equals(nameOf(v))) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectByIdName(g.getChildAt(i), name, out);
+        }
+    }
+
+    /** 原生队列打开时 AM++ 偶发把左栏 #player_container 设成 GONE，左半边整块空白。
+     *  只在右侧 queue_main_content 可见时兜底拉回 VISIBLE，不动正常收起状态。 */
+    private static boolean sNativePcFixLogged;
+    private static void ensureNativeQueueLeftPane(Activity a, boolean land) {
+        if (!land || a == null) {
+            sNativePcFixLogged = false;
+            return;
+        }
+        try {
+            View q = findRightQueue(a, true);
+            if (q == null) return;
+            View pc = id(a, "player_container");
+            if (pc == null || pc.getWidth() < 200) return;
+            if (pc.getVisibility() != View.VISIBLE) {
+                int oldVis = pc.getVisibility();
+                pc.setVisibility(View.VISIBLE);
+                if (!sNativePcFixLogged) {
+                    sNativePcFixLogged = true;
+                    AmLog.i(TAG, "native queue: player_container restored from vis=" + oldVis);
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ensureNativeQueueLeftPane FAILED", t);
+        }
+    }
+
+    private static java.lang.ref.WeakReference<View> sMatPaneRef;
+    private static java.lang.ref.WeakReference<View> sMatOverlayRef;
+    private static boolean sMatNight;
+    private static long sMatProbeAt;
+
+    /** 原生队列右栏的“苹果材质”：浅色暖灰半透明、深色炭灰半透明，
+     *  左缘大圆角 + 1px 细描边，并把面板内文字切成对应明暗，避免白字压浅底。 */
+    private static void styleNativeQueueMaterial(Activity a, boolean land) {
+        if (!land || a == null) {
+            sMatPaneRef = null;
+            return;
+        }
+        try {
+            View q = findRightQueue(a, false);
+            if (q == null) {
+                if (SystemClock.uptimeMillis() - sMatProbeAt > 5000) {
+                    sMatProbeAt = SystemClock.uptimeMillis();
+                    AmLog.i(TAG, "queue material probe: no shown right queue");
+                }
+                sMatPaneRef = null;
+                return;
+            }
+
+            View pane = q;
+            ViewParent par = q.getParent();
+            while (par instanceof View) {
+                View v = (View) par;
+                if (v.getWidth() > q.getWidth() + 2) break;
+                if (v.getHeight() < a.getResources().getDisplayMetrics().heightPixels * 0.9) break;
+                pane = v;
+                par = v.getParent();
+            }
+
+            boolean night = (a.getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            boolean fresh = sMatPaneRef == null || sMatPaneRef.get() != pane || sMatNight != night;
+            if (fresh) {
+                sMatPaneRef = new java.lang.ref.WeakReference<View>(pane);
+                sMatNight = night;
+                int top = 0xF2505052;
+                int bottom = 0xF238383A;
+                int stroke = 0x1FFFFFFF;
+                android.graphics.drawable.GradientDrawable gd =
+                        new android.graphics.drawable.GradientDrawable(
+                                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                                new int[]{top, bottom});
+                float r = dp(24);
+                gd.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+                gd.setStroke(dp(1), stroke);
+                pane.setBackground(gd);
+                pane.setClipToOutline(true);
+                if (pane instanceof ViewGroup) {
+                    ViewGroup pg = (ViewGroup) pane;
+                    for (int i = 0; i < pg.getChildCount(); i++) {
+                        View c = pg.getChildAt(i);
+                        if (c != null && c.getHeight() >= pane.getHeight() * 0.9) {
+                            c.setBackground(null);
+                        }
+                    }
+                    clearOpaqueBlackBackgrounds(pg);
+                    // 原生 pane 根自己的黑色背景会盖住 root background；插一层贴底材质，
+                    // 内容仍在它上面，视觉上就是整块苹果材质。
+                    if (pane instanceof android.widget.FrameLayout) {
+                        android.widget.FrameLayout ov = new android.widget.FrameLayout(pane.getContext());
+                        android.graphics.drawable.GradientDrawable og =
+                                new android.graphics.drawable.GradientDrawable(
+                                        android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                                        new int[]{top, bottom});
+                        og.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+                        og.setStroke(dp(1), stroke);
+                        ov.setBackground(og);
+                        ov.setClickable(false);
+                        ov.setFocusable(false);
+                        ov.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                        pg.addView(ov, 0, new android.widget.FrameLayout.LayoutParams(
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+                        sMatOverlayRef = new java.lang.ref.WeakReference<View>(ov);
+                    }
+                }
+                AmLog.i(TAG, "queue material: night=" + night + " pane="
+                        + pane.getClass().getSimpleName() + " " + pane.getWidth() + "x" + pane.getHeight());
+            }
+            styleQueueTexts(pane, night);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "styleNativeQueueMaterial FAILED", t);
+        }
+    }
+
+    private static void clearOpaqueBlackBackgrounds(View v) {
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) v;
+        if (!v.getClass().getName().contains("MaterialCardView")) {
+            android.graphics.drawable.Drawable bg = v.getBackground();
+            if (bg instanceof android.graphics.drawable.ColorDrawable) {
+                int c = ((android.graphics.drawable.ColorDrawable) bg).getColor();
+                int lum = (((c >> 16) & 0xff) + ((c >> 8) & 0xff) + (c & 0xff)) / 3;
+                if (android.graphics.Color.alpha(c) > 230 && lum < 40) v.setBackground(null);
+            }
+        }
+        for (int i = 0; i < g.getChildCount(); i++) clearOpaqueBlackBackgrounds(g.getChildAt(i));
+    }
+
+    private static void styleQueueTexts(View v, boolean night) {
+        if (v instanceof TextView) {
+            TextView tv = (TextView) v;
+            CharSequence cs = tv.getText();
+            if (cs != null && "清除".contentEquals(cs)) return;
+            String n = nameOf(tv);
+            boolean secondary = "subtitle".equals(n)
+                    || "header_playlist_title_textview".equals(n)
+                    || "mini_player_subtitle".equals(n);
+            tv.setTextColor(secondary ? 0xB3EBEBF0 : 0xFFF5F5F7);
+            tv.setAlpha(secondary ? 0.72f : 1f);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) styleQueueTexts(g.getChildAt(i), night);
+        }
+    }
+
+    /** 随机/循环是 #player_controls 之外的 ModeButton，不跟播放键同一父容器；
+     *  必须补同样的位移，否则播放行会出现两端不动、中间下移的错位。 */
+    private static void tuneModeButtons(java.util.List<View> all, int screenW,
+                                        float modeDy, float density) {
+        try {
+            int maxSize = (int) (80 * density);
+            for (int i = 0; i < all.size(); i++) {
+                View v = all.get(i);
+                if (v == null || v.getVisibility() != View.VISIBLE) continue;
+                if (!"ModeButton".equals(v.getClass().getSimpleName())) continue;
+                int[] p = inWin(v);
+                if (p[0] < 0 || p[0] >= screenW / 2) continue;
+                if (v.getWidth() <= 0 || v.getWidth() > maxSize) continue;
+                if (v.getHeight() <= 0 || v.getHeight() > maxSize) continue;
+                if (Math.abs(v.getTranslationY() - modeDy) > 0.5f) {
+                    v.setTranslationY(modeDy);
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "tuneModeButtons FAILED", t);
         }
     }
 
@@ -852,6 +1416,7 @@ public class LandscapeCore {
     private static void resetIpqStateOnly() {
         sIpqOn = false;
         sQueueOpen = false;
+        sIpqOpenToken++;
         sIpqOv = null;
         sIpqCol = null;
         sIpqRvParent = null;
@@ -867,6 +1432,9 @@ public class LandscapeCore {
         sIpqFreezeRef = null;
         sIpqSongAsked = false;
         sIpqPaneAsked = false;
+        sIpqFinishScheduled = false;
+        sIpqFinishArmed = false;
+        ipqHideCurtain();
     }
 
     /** 视图树被 AM 重建后：把我们记着的旧引用清空，并把 AM 拉回 SONG 态，别让它自己弹出原生队列页。 */
@@ -878,19 +1446,24 @@ public class LandscapeCore {
         for (int i = 0; i < 4; i++) { sQBtnRefs[i] = null; sQBtnVis[i] = -1; sQBtnAlpha[i] = -1f; }
         if (sIpqOn || sIpqOv != null) {
             boolean wasOpen = sIpqOn;
-            AmLog.i(TAG, "decor changed -> queue panel lost, clean up wasOpen=" + wasOpen);
+            Boolean lyricsWant = sLyricsBeforeQueue;
+            AmLog.i(TAG, "decor changed -> queue panel lost, clean up wasOpen=" + wasOpen
+                    + " lyricsWant=" + lyricsWant);
             resetIpqStateOnly();
-            amppSelectPane("SONG");
+            amppSelectPane("SONG", lyricsWant);
             ipqHideQueueFragment(sActivity);
             final View d = decor;
+            final Boolean fWant = lyricsWant;
             d.postDelayed(new Runnable() {
                 public void run() {
-                    View ly = findByIdName(d, "lyrics_main_content");
-                    if (ly != null && ly.getVisibility() != View.VISIBLE) {
-                        ly.setVisibility(View.VISIBLE);
-                        AmLog.i(TAG, "decor changed -> lyrics visible again");
+                    if (fWant == null || fWant.booleanValue()) {
+                        View ly = findByIdName(d, "lyrics_main_content");
+                        if (ly != null && ly.getVisibility() != View.VISIBLE) {
+                            ly.setVisibility(View.VISIBLE);
+                            AmLog.i(TAG, "decor changed -> lyrics visible again");
+                        }
                     }
-                    amppSelectPane("SONG");
+                    amppSelectPane("SONG", fWant);
                     ipqHideQueueFragment(sActivity);
                     forceSheetOpaque(d);
                 }
@@ -935,6 +1508,7 @@ public class LandscapeCore {
                     if (inWin(c0)[0] > inWin(c1)[0]) { View t0 = c0; c0 = c1; c1 = t0; }
                     sQBtnComment = new java.lang.ref.WeakReference<View>(c0);
                     sQBtnQueue = new java.lang.ref.WeakReference<View>(c1);
+                    offsetCommentButton(c0);
                     AmLog.i(TAG, "proxy found buttons comment@" + inWin(c0)[0] + " queue@"
                             + inWin(c1)[0]);
                 }
@@ -955,6 +1529,7 @@ public class LandscapeCore {
                 });
                 View cbx = sQBtnComment == null ? null : sQBtnComment.get();
                 if (cbx == null) return;
+                offsetCommentButton(cbx);
                 int[] hw = inWin(host);
                 int[] cw = inWin(cbx);
                 int[] qw = inWin(qb);
@@ -990,6 +1565,7 @@ public class LandscapeCore {
                 View cb = sQBtnComment == null ? null : sQBtnComment.get();
                 forceUsable(cb, "comment");
                 forceUsable(qb, "queue");
+                normalizeBottomButtons();
             }
         } catch (Throwable t) {
             AmLog.e(TAG, "ensureTapProxy FAILED", t);
@@ -1009,26 +1585,189 @@ public class LandscapeCore {
         }
     }
 
+    /** 底部歌词/队列两颗按钮。只对这两颗做半透明复位，避免误伤翻译按钮。 */
+    private static boolean isBottomToggle(View b) {
+        if (b == null) return false;
+        View c = sQBtnComment == null ? null : sQBtnComment.get();
+        View q = sQBtnQueue == null ? null : sQBtnQueue.get();
+        return b == c || b == q;
+    }
+
+    private static boolean sBottomEnableGuard;
+
+    /** AM++ 的 TabletPlayerComponents 会持续把这两颗按钮 setEnabled(false)，tick 里补 true
+     *  下一帧又被压回去，视觉上就是一直灰。这里直接在 View.setEnabled 入口拦掉针对这两颗的 false。 */
+    private static void ensureBottomEnableGuard() {
+        if (sBottomEnableGuard) return;
+        try {
+            XposedHelpers.findAndHookMethod(View.class, "setEnabled", new Object[]{
+                    Boolean.TYPE, new XC_MethodHook() {
+                        protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
+                            if (p.args == null || p.args.length == 0) return;
+                            if (!(p.args[0] instanceof Boolean) || ((Boolean) p.args[0]).booleanValue()) return;
+                            if (p.thisObject instanceof View && isBottomToggle((View) p.thisObject)) {
+                                p.args[0] = Boolean.TRUE;
+                            }
+                        }
+                    }});
+            sBottomEnableGuard = true;
+            AmLog.i(TAG, "bottom enable guard installed");
+        } catch (Throwable t) {
+            AmLog.e(TAG, "bottom enable guard FAILED", t);
+        }
+    }
+
+    private static void normalizeBottomToggle(View b, boolean selected) {
+        if (b == null) return;
+        ensureBottomEnableGuard();
+        if (b.isPressed()) b.setPressed(false);
+        if (b.getAlpha() < 1f) b.setAlpha(1f);
+        if (b.getVisibility() != View.VISIBLE) b.setVisibility(View.VISIBLE);
+        if (b instanceof android.widget.ImageView) {
+            android.widget.ImageView iv = (android.widget.ImageView) b;
+            if (iv.getImageAlpha() != 255) iv.setImageAlpha(255);
+        }
+        if (!b.isEnabled()) b.setEnabled(true);
+        if (!b.isClickable()) b.setClickable(true);
+        if (b.isSelected() != selected) b.setSelected(selected);
+        // AM 的队列/歌词 sheet 会给整条 media controls 根做半透明转场；
+        // 子按钮 alpha 是 1 也会跟着变暗，所以把最近几层透明祖先一起拉回来。
+        android.view.ViewParent p = b.getParent();
+        for (int i = 0; p instanceof View && i < 4; i++) {
+            View pv = (View) p;
+            if (pv.getAlpha() < 1f) {
+                pv.animate().cancel();
+                pv.setAlpha(1f);
+            }
+            p = pv.getParent();
+        }
+        b.refreshDrawableState();
+    }
+
+    /** 退出队列后按实际 pane 把两颗按钮恢复到正常亮度/正确选中态。 */
+    private static void normalizeBottomButtons() {
+        if (sIpqOn) return;
+        Boolean expanded = amppLyricsExpanded();
+        boolean lyricsSelected = expanded == null || expanded.booleanValue();
+        View dec = sActivity == null ? null : sActivity.getWindow().getDecorView();
+        if (dec != null) {
+            java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
+            collectButtonsRaw(dec, hits);
+            if (hits.size() >= 2) {
+                View c0 = hits.get(0);
+                View c1 = hits.get(1);
+                if (inWin(c0)[0] > inWin(c1)[0]) { View t0 = c0; c0 = c1; c1 = t0; }
+                sQBtnComment = new java.lang.ref.WeakReference<View>(c0);
+                sQBtnQueue = new java.lang.ref.WeakReference<View>(c1);
+                offsetCommentButton(c0);
+                normalizeBottomToggle(c0, lyricsSelected);
+                normalizeBottomToggle(c1, false);
+                return;
+            }
+        }
+        View cbFallback = sQBtnComment == null ? null : sQBtnComment.get();
+        offsetCommentButton(cbFallback);
+        normalizeBottomToggle(cbFallback, lyricsSelected);
+        normalizeBottomToggle(sQBtnQueue == null ? null : sQBtnQueue.get(), false);
+    }
+
     private static float sProxyDownX, sProxyDownY;
+
+    private static java.lang.ref.WeakReference<View> sProxyPressed;
+    private static float sProxyPressedAlpha = 1f;
+    private static float sProxyPressedScale = 1f;
+
+    /** 歌词按钮和队列按钮原本只隔约 8dp，触摸热区会打架；把歌词按钮整体左移 24dp，
+     *  并把代理分界线放在「歌词按钮右边」和「队列按钮左边」的中间，而不是两个左边缘的中点。 */
+    private static void offsetCommentButton(View cb) {
+        if (cb == null) return;
+        float dx = -24f * cb.getResources().getDisplayMetrics().density;
+        if (Math.abs(cb.getTranslationX() - dx) > 0.5f) cb.setTranslationX(dx);
+    }
+
+    /** 透明代理截走了触摸，底层按钮收不到 pressed 态，就会一直灰着。
+     *  代理自己给命中的那颗做按下动画：降 alpha + 轻微缩放 + 震动。 */
+    private static View proxyTargetAt(float x) {
+        View pv = sQProxyRef == null ? null : sQProxyRef.get();
+        int split = (pv == null ? dp(130) : pv.getWidth() / 2);
+        View cb0 = sQBtnComment == null ? null : sQBtnComment.get();
+        View qb0 = sQBtnQueue == null ? null : sQBtnQueue.get();
+        if (cb0 != null && qb0 != null) {
+            int cbRight = inWin(cb0)[0] + cb0.getWidth();
+            split = (cbRight + inWin(qb0)[0]) / 2 - (pv == null ? 0 : inWin(pv)[0]);
+        }
+        return x > split
+                ? (sQBtnQueue == null ? null : sQBtnQueue.get())
+                : (sQBtnComment == null ? null : sQBtnComment.get());
+    }
+
+    private static void proxyPressDown(float x) {
+        try {
+            View t = proxyTargetAt(x);
+            if (t == null) return;
+            if (isBottomToggle(t)) {
+                if (t.isPressed()) t.setPressed(false);
+                if (t.getAlpha() < 1f) t.setAlpha(1f);
+                if (t instanceof android.widget.ImageView) {
+                    android.widget.ImageView iv = (android.widget.ImageView) t;
+                    if (iv.getImageAlpha() != 255) iv.setImageAlpha(255);
+                }
+            }
+            sProxyPressed = new java.lang.ref.WeakReference<View>(t);
+            sProxyPressedAlpha = t.getAlpha();
+            sProxyPressedScale = t.getScaleX();
+            t.setEnabled(true);
+            t.setClickable(true);
+            t.setPressed(true);
+            t.setAlpha(Math.max(0.35f, sProxyPressedAlpha * 0.70f));
+            t.setScaleX(sProxyPressedScale * 0.94f);
+            t.setScaleY(sProxyPressedScale * 0.94f);
+            t.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+        } catch (Throwable t) {
+        }
+    }
+
+    private static void proxyPressUp() {
+        try {
+            View t = sProxyPressed == null ? null : sProxyPressed.get();
+            if (t != null) {
+                t.setPressed(false);
+                if (isBottomToggle(t)) {
+                    t.setAlpha(1f);
+                    if (t instanceof android.widget.ImageView) {
+                        android.widget.ImageView iv = (android.widget.ImageView) t;
+                        if (iv.getImageAlpha() != 255) iv.setImageAlpha(255);
+                    }
+                    t.refreshDrawableState();
+                } else {
+                    t.setAlpha(sProxyPressedAlpha);
+                }
+                t.setScaleX(sProxyPressedScale);
+                t.setScaleY(sProxyPressedScale);
+            }
+        } catch (Throwable t) {
+        } finally {
+            sProxyPressed = null;
+        }
+    }
 
     private static boolean onProxyTouch(android.view.MotionEvent e) {
         if (e.getAction() == android.view.MotionEvent.ACTION_DOWN) {
             sProxyDownX = e.getX();
             sProxyDownY = e.getY();
+            proxyPressDown(e.getX());
+            return true;
+        }
+        if (e.getAction() == android.view.MotionEvent.ACTION_CANCEL) {
+            proxyPressUp();
             return true;
         }
         if (e.getAction() == android.view.MotionEvent.ACTION_UP) {
             float dx = Math.abs(e.getX() - sProxyDownX);
             float dy = Math.abs(e.getY() - sProxyDownY);
+            proxyPressUp();
             if (dx > 30 || dy > 30) return true;
-            View pv = sQProxyRef == null ? null : sQProxyRef.get();
-            int split = (pv == null ? dp(130) : pv.getWidth() / 2);
-            View cb0 = sQBtnComment == null ? null : sQBtnComment.get();
-            View qb0 = sQBtnQueue == null ? null : sQBtnQueue.get();
-            if (cb0 != null && qb0 != null) {
-                split = (inWin(cb0)[0] + inWin(qb0)[0]) / 2 - (pv == null ? 0 : inWin(pv)[0]);
-            }
-            boolean right = e.getX() > split;
+            boolean right = proxyTargetAt(e.getX()) == (sQBtnQueue == null ? null : sQBtnQueue.get());
             if (right) {
                 if (sIpqOn && !ipqAlive()) {
                     AmLog.i(TAG, "proxy tap: panel lost, reset then reopen");
@@ -1039,9 +1778,7 @@ public class LandscapeCore {
                 return true;
             }
             if (sIpqOn) closeIpq();
-            View target = right
-                    ? (sQBtnQueue == null ? null : sQBtnQueue.get())
-                    : (sQBtnComment == null ? null : sQBtnComment.get());
+            View target = sQBtnComment == null ? null : sQBtnComment.get();
             if (target == null) {
                 AmLog.i(TAG, "proxy tap: no target");
                 return true;
@@ -1052,7 +1789,7 @@ public class LandscapeCore {
             target.setEnabled(true);
             target.setClickable(true);
             boolean ok = target.performClick();
-            AmLog.i(TAG, "proxy tap " + (right ? "queue" : "comment")
+            AmLog.i(TAG, "proxy tap comment"
                     + " performClick=" + ok + " vis=" + target.getVisibility()
                     + " wasEnabled=" + wasEn + " enabled=" + target.isEnabled());
             return true;
@@ -1545,6 +2282,15 @@ public class LandscapeCore {
             for (int i = 0; i < 4; i++) {
                 View b = sQBtnRefs[i] == null ? null : sQBtnRefs[i].get();
                 if (b == null) continue;
+                if (isBottomToggle(b)) {
+                    if (b.isPressed()) b.setPressed(false);
+                    if (b.getAlpha() < 1f) b.setAlpha(1f);
+                    if (b instanceof android.widget.ImageView) {
+                        android.widget.ImageView iv = (android.widget.ImageView) b;
+                        if (iv.getImageAlpha() != 255) iv.setImageAlpha(255);
+                    }
+                    sQBtnAlpha[i] = 1f;
+                }
                 if (b.getVisibility() != View.INVISIBLE) b.setVisibility(View.INVISIBLE);
                 if (sQBtnAlpha[i] < 0) sQBtnAlpha[i] = b.getAlpha();
                 if (b.getAlpha() != 0f) b.setAlpha(0f);
@@ -1585,6 +2331,14 @@ public class LandscapeCore {
             if (b != null && sQBtnVis[i] >= 0) {
                 b.setVisibility(sQBtnVis[i]);
                 if (sQBtnAlpha[i] >= 0f) b.setAlpha(sQBtnAlpha[i]);
+                if (isBottomToggle(b)) {
+                    if (b.isPressed()) b.setPressed(false);
+                    b.setAlpha(1f);
+                    if (b instanceof android.widget.ImageView) {
+                        android.widget.ImageView iv = (android.widget.ImageView) b;
+                        if (iv.getImageAlpha() != 255) iv.setImageAlpha(255);
+                    }
+                }
                 if (!b.isEnabled()) b.setEnabled(true);
                 if (!b.isClickable()) b.setClickable(true);
                 b.invalidate();
@@ -1594,6 +2348,7 @@ public class LandscapeCore {
             sQBtnVis[i] = -1;
             sQBtnAlpha[i] = -1f;
         }
+        normalizeBottomButtons();
         if (n > 0) AmLog.i(TAG, "float buttons restored n=" + n);
     }
 
@@ -1678,6 +2433,268 @@ public class LandscapeCore {
     private static boolean sQueueOpen;
     /** panel 刚点开的时刻：AM 的队列 fragment 是异步造的，这段窗口里 rv 还不存在。 */
     private static long sIpqOpenAt;
+    /** 横屏进入后把原生队列 fragment 在屏幕外先养起来：首次点队列不再等它现场造列表。 */
+    private static java.lang.ref.WeakReference<android.widget.FrameLayout> sPrewarmRootRef;
+    private static java.lang.ref.WeakReference<View> sPrewarmRvRef;
+    private static java.lang.ref.WeakReference<View> sPrewarmClearRef;
+    private static java.lang.ref.WeakReference<Object> sPrewarmFragRef;
+    private static java.lang.ref.WeakReference<Object> sPrewarmParentRef;
+    private static boolean sPrewarmReady;
+    private static boolean sPrewarmUsed;
+    private static boolean sPrewarmFailed;
+    private static boolean sIpqPrewarmUsed;
+
+    /** 横屏稳定 1.2s 后在屏幕外把 AM 原生队列 fragment 先建好，让第一次点队列直接复用。
+     *  预热视图打在 player_fragments_host 里并整体平移到屏幕外，alpha 0.01，
+     *  findByIdName 会跳过带这个 tag 的子树，避免污染正常队列查找。 */
+    private static void maybePrewarmQueue(Activity a) {
+        if (a == null || sIpqOn || sPrewarmReady || sPrewarmFailed) return;
+        if (sPrewarmRootRef != null) return;
+        if (SystemClock.uptimeMillis() - sLandscapeAtMs < 1200L) return;
+        prewarmQueue(a);
+    }
+
+    private static Object getObjectFieldDeep(Object o, String name) {
+        if (o == null) return null;
+        Class<?> c = o.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(o);
+            } catch (Throwable ignore) {}
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    /** AM 的 MainActivity 不是 FragmentActivity，R8 把 getSupportFragmentManager 也删了；
+     *  但它内部仍是 androidx FragmentActivity：W(FragmentController).a(host).d(FragmentManager)。 */
+    private static Object findActivityFragmentManager(Activity a) {
+        Object controller = getObjectFieldDeep(a, "W");
+        Object host = getObjectFieldDeep(controller, "a");
+        Object fm = getObjectFieldDeep(host, "d");
+        if (fm != null) return fm;
+        return null;
+    }
+
+    private static java.util.List<?> findFragmentList(Object fm) {
+        if (fm == null) return null;
+        java.util.List<?> fallback = null;
+        String[] names = new String[]{"getFragments", "a", "d", "e"};
+        for (String name : names) {
+            try {
+                Method m = fm.getClass().getMethod(name);
+                if (m.getParameterTypes().length != 0) continue;
+                if (!java.util.List.class.isAssignableFrom(m.getReturnType())
+                        && !java.util.ArrayList.class.isAssignableFrom(m.getReturnType())) continue;
+                Object r = m.invoke(fm);
+                if (r instanceof java.util.List) {
+                    java.util.List<?> l = (java.util.List<?>) r;
+                    if (fallback == null) fallback = l;
+                    for (Object f : l) {
+                        if (f != null && f.getClass().getName().contains("PlayerMainFragment")) return l;
+                    }
+                }
+            } catch (Throwable ignore) {}
+        }
+        // AM 7.0.3 的 FragmentManager 里 c 是 FragmentStore，f() 返回 fragment 列表。
+        try {
+            Object store = getObjectFieldDeep(fm, "c");
+            if (store != null) {
+                Method f = store.getClass().getMethod("f");
+                if (f.getParameterTypes().length == 0) {
+                    Object r = f.invoke(store);
+                    if (r instanceof java.util.List) {
+                        java.util.List<?> l = (java.util.List<?>) r;
+                        for (Object fr : l) {
+                            if (fr != null && fr.getClass().getName().contains("PlayerMainFragment")) return l;
+                        }
+                        if (fallback == null) fallback = l;
+                    }
+                }
+            }
+        } catch (Throwable ignore) {}
+        return fallback;
+    }
+
+    private static Object findPlayerMainFragment(Object fm, int depth) {
+        if (fm == null || depth > 5) return null;
+        java.util.List<?> list = findFragmentList(fm);
+        if (list == null) return null;
+        for (Object f : list) {
+            if (f != null && f.getClass().getName().contains("PlayerMainFragment")) return f;
+        }
+        for (Object f : list) {
+            if (f == null) continue;
+            try {
+                Object child = f.getClass().getMethod("getChildFragmentManager").invoke(f);
+                Object hit = findPlayerMainFragment(child, depth + 1);
+                if (hit != null) return hit;
+            } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+
+    private static String fragNames(java.util.List<?> list) {
+        StringBuilder sb = new StringBuilder();
+        if (list == null) return "null";
+        for (int i = 0; i < list.size() && i < 8; i++) {
+            Object f = list.get(i);
+            if (f != null) sb.append(i == 0 ? "" : ",").append(f.getClass().getSimpleName());
+        }
+        return sb.length() == 0 ? "empty" : sb.toString();
+    }
+
+    private static void prewarmQueue(Activity a) {
+        try {
+            View dec = a.getWindow().getDecorView();
+            if (!(dec instanceof ViewGroup)) return;
+            Object fm = findActivityFragmentManager(a);
+            Object parent = findPlayerMainFragment(fm, 0);
+            View parentView = null;
+            if (parent != null) {
+                try {
+                    Object v = parent.getClass().getMethod("getView").invoke(parent);
+                    if (v instanceof View && ((View) v).getWidth() > 0) parentView = (View) v;
+                } catch (Throwable ignore) {}
+            }
+            if (parent == null || !(parentView instanceof ViewGroup)) {
+                AmLog.i(TAG, "prewarm: parent not found fm=" + fm + " list="
+                        + fragNames(findFragmentList(fm)));
+                sPrewarmFailed = true;
+                return;
+            }
+            ViewGroup pv = (ViewGroup) parentView;
+            int w = pv.getWidth();
+            int h = pv.getHeight();
+            if (w < 400 || h < 400) return;
+
+            android.widget.FrameLayout root = new android.widget.FrameLayout(a);
+            root.setTag("amland_prewarm");
+            root.setAlpha(0.01f);
+            root.setTranslationX(w);
+            root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            root.setId(View.generateViewId());
+            pv.addView(root, new android.widget.FrameLayout.LayoutParams(w, h));
+            sPrewarmRootRef = new java.lang.ref.WeakReference<android.widget.FrameLayout>(root);
+            sPrewarmParentRef = new java.lang.ref.WeakReference<Object>(parent);
+
+            Class<?> fragCls = Class.forName(
+                    "com.apple.android.music.player.fragment.NewPlayerQueueViewFragment",
+                    false, a.getClassLoader());
+            Object frag = fragCls.getDeclaredConstructor().newInstance();
+            // 队列 fragment 的基类 m 里 a/b/c 是 PlayerMainFragment 传进来的播放控制器；
+            // 预热 fragment 是手动挂成子 fragment，必须自己补齐，否则 onCreateView 拿到空控制器。
+            Class<?> baseM = Class.forName(
+                    "com.apple.android.music.player.fragment.m", false, a.getClassLoader());
+            for (String fn : new String[]{"a", "b", "c"}) {
+                try {
+                    Field f = baseM.getField(fn);
+                    f.set(frag, f.get(parent));
+                } catch (Throwable ignore) {}
+            }
+            try {
+                Class<?> baseE = Class.forName(
+                        "com.apple.android.music.player.fragment.e", false, a.getClassLoader());
+                Field z = baseE.getField("Z");
+                z.set(frag, z.get(parent));
+            } catch (Throwable ignore) {}
+
+            Object cfm = parent.getClass().getMethod("getChildFragmentManager").invoke(parent);
+            Object tx = cfm.getClass().getMethod("beginTransaction").invoke(cfm);
+            Method add = null;
+            for (Method m : tx.getClass().getMethods()) {
+                if (!"add".equals(m.getName()) || m.getParameterTypes().length != 3) continue;
+                if (m.getParameterTypes()[0] != Integer.TYPE) continue;
+                add = m;
+                break;
+            }
+            if (add == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
+            add.invoke(tx, root.getId(), frag, "amland_prewarm");
+            boolean committed = false;
+            try {
+                tx.getClass().getMethod("commitNowAllowingStateLoss").invoke(tx);
+                committed = true;
+            } catch (Throwable ignore) {}
+            if (!committed) {
+                tx.getClass().getMethod("commitAllowingStateLoss").invoke(tx);
+            }
+            sPrewarmFragRef = new java.lang.ref.WeakReference<Object>(frag);
+            AmLog.i(TAG, "prewarm: fragment added parent=" + parent.getClass().getSimpleName()
+                    + " root=" + w + "x" + h);
+            waitPrewarmReady(root, 0);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "prewarm FAILED", t);
+            sPrewarmFailed = true;
+            dropPrewarmFragment();
+        }
+    }
+
+    private static void waitPrewarmReady(final View root, final int tries) {
+        if (root == null) { sPrewarmFailed = true; return; }
+        root.postDelayed(new Runnable() {
+            public void run() {
+                if (sPrewarmRootRef == null || sPrewarmRootRef.get() != root) return;
+                View rv = findRaw(root, "queue_main_content");
+                if (rv != null) {
+                    sPrewarmRvRef = new java.lang.ref.WeakReference<View>(rv);
+                    View clear = findRaw(root, "clear_button");
+                    if (clear != null) sPrewarmClearRef = new java.lang.ref.WeakReference<View>(clear);
+                    sPrewarmReady = true;
+                    int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
+                    AmLog.i(TAG, "prewarm: ready rows=" + rows + " rv=" + rv.getWidth() + "x" + rv.getHeight());
+                    return;
+                }
+                if (tries >= 35) {
+                    AmLog.i(TAG, "prewarm: timeout, no queue_main_content");
+                    sPrewarmFailed = true;
+                    dropPrewarmFragment();
+                    return;
+                }
+                waitPrewarmReady(root, tries + 1);
+            }
+        }, 100);
+    }
+
+    /** 销毁屏幕外的预热 fragment/容器。退出横屏时调用，避免下一次进入重复挂一份。 */
+    private static void dropPrewarmFragment() {
+        Object parent = sPrewarmParentRef == null ? null : sPrewarmParentRef.get();
+        Object frag = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+        try {
+            if (parent != null && frag != null) {
+                Object cfm = parent.getClass().getMethod("getChildFragmentManager").invoke(parent);
+                Object tx = cfm.getClass().getMethod("beginTransaction").invoke(cfm);
+                Method remove = null;
+                for (Method m : tx.getClass().getMethods()) {
+                    if (!"remove".equals(m.getName()) || m.getParameterTypes().length != 1) continue;
+                    remove = m;
+                    break;
+                }
+                if (remove != null) {
+                    remove.invoke(tx, frag);
+                    try {
+                        tx.getClass().getMethod("commitNowAllowingStateLoss").invoke(tx);
+                    } catch (Throwable ignore) {
+                        tx.getClass().getMethod("commitAllowingStateLoss").invoke(tx);
+                    }
+                }
+            }
+        } catch (Throwable ignore) {}
+        try {
+            android.widget.FrameLayout root = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
+            if (root != null && root.getParent() instanceof ViewGroup) {
+                ((ViewGroup) root.getParent()).removeView(root);
+            }
+        } catch (Throwable ignore) {}
+        sPrewarmRootRef = null;
+        sPrewarmRvRef = null;
+        sPrewarmClearRef = null;
+        sPrewarmFragRef = null;
+        sPrewarmParentRef = null;
+        sPrewarmReady = false;
+        sPrewarmUsed = false;
+    }
 
     private static ViewGroup findSheetRL(View dec) {
         View sheet = findByIdName(dec, "player_sheet_container");
@@ -1697,7 +2714,7 @@ public class LandscapeCore {
      *  就立刻抓走它搬到右列。不依赖我们自己的透明代理有没有吃到那一下。 */
     private static void autoCaptureQueue(Activity a) {
         try {
-            if (a == null || !sIpqOn) return;
+            if (a == null || !sIpqOn || sIpqPrewarmUsed) return;
             View dec = a.getWindow().getDecorView();
             if (dec == null) return;
             View rv = findByIdName(dec, "queue_main_content");
@@ -1725,9 +2742,8 @@ public class LandscapeCore {
                 }
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                ipqRemovePlaceholderWhenReady(col, rv);
+                ipqRemovePlaceholderWhenReady(col, rv, dec);
                 hideFloatButtons(dec);
-                ipqScheduleSong(dec);
                 AmLog.i(TAG, "ipq: rv re-attached");
             }
         } catch (Throwable t) {
@@ -2703,6 +3719,23 @@ public class LandscapeCore {
 
     /** 调 AM++ 自己的双栏面板切换（它内部就是这么切 SONG/QUEUE 的），绕开那颗转发按钮。 */
     private static boolean amppSelectPane(String paneName) {
+        return amppSelectPane(paneName,
+                "QUEUE".equals(paneName) ? Boolean.FALSE : Boolean.TRUE);
+    }
+
+    /** 只切 pane，不动用户当前歌词展开状态。 */
+    private static boolean amppSelectPaneKeepLyrics(String paneName) {
+        return amppSelectPane(paneName, null);
+    }
+
+    /** lyricsExpanded 传 null 表示保留当前值；传 false/true 才强制改。 */
+    private static boolean amppSelectPane(String paneName, Boolean lyricsExpanded) {
+        return amppSelectPane(paneName, lyricsExpanded, false);
+    }
+
+    /** forceBusy=true 才允许清掉 PlayerMainFragment 的 j/k 过渡守卫。
+     *  关闭路径第一次/300ms 不硬闯：过渡还在跑时硬闯会叠出第二套封面。900ms 兜底才强清。 */
+    private static boolean amppSelectPane(String paneName, Boolean lyricsExpanded, boolean forceBusy) {
         try {
             Class<?> c = Class.forName(
                     "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
@@ -2712,83 +3745,224 @@ public class LandscapeCore {
             Object map = sf.get(inst);
             if (!(map instanceof java.util.Map)) return false;
             java.util.Map<?, ?> sessions = (java.util.Map<?, ?>) map;
+            Object fallback = null;
             for (Object session : sessions.values()) {
                 if (session == null) continue;
-                Class<?> sc = session.getClass();
-                java.lang.reflect.Field cf = sc.getDeclaredField("controller");
-                cf.setAccessible(true);
-                Object controller = cf.get(session);
-                java.lang.reflect.Field nf = sc.getDeclaredField("native");
-                nf.setAccessible(true);
-                Object contract = nf.get(session);
-                java.lang.reflect.Field stf = sc.getDeclaredField("states");
-                stf.setAccessible(true);
-                Object st = stf.get(session);
-                if (!(st instanceof java.util.Map)) return false;
-                Object pane = ((java.util.Map<?, ?>) st).get(paneName);
-                if (pane == null) return false;
-                // AM++ 用 lyricsExpanded 决定右列显示歌词还是队列；只切原生 pane 会被它盖回歌词。
-                try {
-                    java.lang.reflect.Field le = sc.getDeclaredField("lyricsExpanded");
-                    le.setAccessible(true);
-                    le.setBoolean(session, !"QUEUE".equals(paneName));
-                    AmLog.i(TAG, "ampp lyricsExpanded -> " + le.getBoolean(session));
-                } catch (Throwable t2) {
-                    AmLog.e(TAG, "set lyricsExpanded FAILED", t2);
+                if (fallback == null) fallback = session;
+                if (!sessionAttached(session)) {
+                    AmLog.i(TAG, "ampp select " + paneName + " skip detached session");
+                    continue;
                 }
-                java.lang.reflect.Field mf = contract.getClass().getDeclaredField("selectPane");
-                mf.setAccessible(true);
-                Object mv = mf.get(contract);
-                if (!(mv instanceof java.lang.reflect.Method)) return false;
-                AmLog.i(TAG, "ampp selectPane sig=" + ((java.lang.reflect.Method) mv));
-                ((java.lang.reflect.Method) mv).invoke(controller, pane, null);
-                AmLog.i(TAG, "ampp select pane " + paneName + " ok");
-                final Object fController = controller;
-                final Class<?> fSc = sc;
-                final Object fContract = contract;
-                final Object sessionForProbe = session;
-                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
-                    public void run() {
-                        try {
-                            java.lang.reflect.Field pf = fSc.getDeclaredField("paneField");
-                            pf.setAccessible(true);
-                            Object paneObj = pf.get(fController);
-                            java.lang.reflect.Field paneFld = fContract.getClass().getDeclaredField("pane");
-                            paneFld.setAccessible(true);
-                            Object cur = paneFld.get(fContract);
-                            View qv = sDecorRef == null ? null : findByClassName(sDecorRef.get(), "androidx.recyclerview.widget.RecyclerView");
-                            AmLog.i(TAG, "ampp after: paneField=" + paneObj + " pane=" + cur + " rv=" + (qv == null ? "null" : (idName(qv) + " " + qv.getWidth() + "x" + qv.getHeight() + " vis=" + qv.getVisibility())));
-                            if (paneObj != null && !"QUEUE".equals(((Enum<?>) paneObj).name())) {
-                                java.lang.reflect.Field stF2 = fSc.getDeclaredField("states");
-                                stF2.setAccessible(true);
-                                Object qPane = ((java.util.Map<?, ?>) stF2.get(sessionForProbe)).get("QUEUE");
-                                java.lang.reflect.Method s1 = null;
-                                for (java.lang.reflect.Method m : fController.getClass().getDeclaredMethods()) {
-                                    if (!m.getName().equals("s1") && !m.getName().equals("setPane")) continue;
-                                    if (m.getParameterCount() != 2) continue;
-                                    Class<?>[] pt = m.getParameterTypes();
-                                    if (!pt[0].isEnum()) continue;
-                                    s1 = m;
-                                    AmLog.i(TAG, "fallback candidate " + m);
-                                    break;
-                                }
-                                if (s1 != null) {
-                                    s1.setAccessible(true);
-                                    s1.invoke(fController, qPane, null);
-                                    AmLog.i(TAG, "fallback invoke ok, pane now=" + pf.get(fController));
-                                }
-                            }
-                        } catch (Throwable t3) {
-                            AmLog.e(TAG, "ampp after probe FAILED", t3);
-                        }
-                    }
-                }, 500);
-                return true;
+                if (amppSelectPaneOnSession(session, paneName, lyricsExpanded, forceBusy)) {
+                    AmLog.i(TAG, "ampp select " + paneName + " on attached session");
+                    return true;
+                }
+            }
+            if (fallback != null) {
+                AmLog.i(TAG, "ampp select " + paneName + " fallback first session");
+                return amppSelectPaneOnSession(fallback, paneName, lyricsExpanded, forceBusy);
             }
         } catch (Throwable t) {
             AmLog.e(TAG, "ampp select pane FAILED " + paneName, t);
         }
         return false;
+    }
+
+    /** 只对指定 session 调一次 selectPane；map 里可能有已 detach 的旧 session，
+     *  之前无条件取第一个，会出现「日志 ok 但界面没切」的情况。 */
+    private static boolean amppSelectPaneOnSession(Object session, String paneName,
+                                                   Boolean lyricsExpanded, boolean forceBusy) {
+        // 每次尝试先推进序号：即使这次因为过渡忙被跳过，也要让更早的 500ms probe 失效。
+        final int fSelectSeqEarly = ++sPaneSelectSeq;
+        try {
+            Class<?> sc = session.getClass();
+            java.lang.reflect.Field cf = sc.getDeclaredField("controller");
+            cf.setAccessible(true);
+            Object controller = cf.get(session);
+            java.lang.reflect.Field nf = sc.getDeclaredField("native");
+            nf.setAccessible(true);
+            Object contract = nf.get(session);
+            java.lang.reflect.Field stf = sc.getDeclaredField("states");
+            stf.setAccessible(true);
+            Object st = stf.get(session);
+            if (!(st instanceof java.util.Map)) return false;
+            Object pane = ((java.util.Map<?, ?>) st).get(paneName);
+            if (pane == null) return false;
+            // 关键：队列打开过渡还没走完时，不要硬清 j/k 再叠一次 SONG 过渡。
+            // 清守卫 = 让第二套 pane 转场与第一套重叠，封面会留下一个“鬼影”。
+            // 关闭第一次和 +300ms 都先让路；只有 +900ms 兜底才允许强清。
+            boolean busy = paneTransitionBusy(controller);
+            if (busy && !forceBusy) {
+                AmLog.i(TAG, "ampp select " + paneName
+                        + " skipped: transition busy, wait retry");
+                return false;
+            }
+            // AM++ 用 lyricsExpanded 决定右列显示歌词还是队列；只切原生 pane 会被它盖回歌词。
+            try {
+                java.lang.reflect.Field le = sc.getDeclaredField("lyricsExpanded");
+                le.setAccessible(true);
+                if (lyricsExpanded != null) {
+                    le.setBoolean(session, lyricsExpanded.booleanValue());
+                }
+                AmLog.i(TAG, "ampp select " + paneName + " lyricsExpanded -> "
+                        + le.getBoolean(session) + (lyricsExpanded == null ? " (kept)" : ""));
+            } catch (Throwable t2) {
+                AmLog.e(TAG, "set lyricsExpanded FAILED", t2);
+            }
+            java.lang.reflect.Field mf = contract.getClass().getDeclaredField("selectPane");
+            mf.setAccessible(true);
+            Object mv = mf.get(contract);
+            if (!(mv instanceof java.lang.reflect.Method)) return false;
+            AmLog.i(TAG, "ampp selectPane sig=" + ((java.lang.reflect.Method) mv));
+            // PlayerMainFragment.s1 开头是 if (!j && !k) { j = k = true; ... }。
+            // 队列过渡被打断时 j/k 会永久留在 true，之后所有 selectPane 都静默 no-op。
+            // 这里只在兜底（+900ms）或过渡空闲时提交；空闲时 j/k 本来就是 false，不用清。
+            if (busy) {
+                resetPaneTransitionGuards(controller);
+            }
+            ((java.lang.reflect.Method) mv).invoke(controller, pane, null);
+            AmLog.i(TAG, "ampp select pane " + paneName + " ok");
+            final Object fController = controller;
+            final Class<?> fSc = sc;
+            final Object fContract = contract;
+            final Object sessionForProbe = session;
+            final Object fTargetPane = pane;
+            final String fTargetName = paneName;
+            final int fSelectSeq = fSelectSeqEarly;
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        if (fSelectSeq != sPaneSelectSeq) {
+                            AmLog.i(TAG, "ampp stale probe dropped seq=" + fSelectSeq
+                                    + " cur=" + sPaneSelectSeq + " target=" + fTargetName);
+                            return;
+                        }
+                        Object paneObj = paneValueOf(sessionForProbe, fController);
+                        java.lang.reflect.Field paneFld = fContract.getClass().getDeclaredField("pane");
+                        paneFld.setAccessible(true);
+                        Object cur = paneFld.get(fContract);
+                        View qv = sDecorRef == null ? null : findByClassName(sDecorRef.get(), "androidx.recyclerview.widget.RecyclerView");
+                        String actual = paneObj instanceof Enum ? ((Enum<?>) paneObj).name() : String.valueOf(paneObj);
+                        AmLog.i(TAG, "ampp after: paneField=" + actual + " pane=" + cur + " rv=" + (qv == null ? "null" : (idName(qv) + " " + qv.getWidth() + "x" + qv.getHeight() + " vis=" + qv.getVisibility())));
+                        // 之前的 fallback 只修“开队列”：只要当前不是 QUEUE 就强行切 QUEUE。
+                        // 关闭路径 select SONG 成功后，500ms 后这条 fallback 又把 pane 切回 QUEUE，
+                        // 左栏于是又变成队列页。这里改成只补“当初请求的目标 pane”。
+                        if (!fTargetName.equals(actual)) {
+                            java.lang.reflect.Method s1 = null;
+                            for (java.lang.reflect.Method m : fController.getClass().getDeclaredMethods()) {
+                                if (!m.getName().equals("s1") && !m.getName().equals("setPane")) continue;
+                                if (m.getParameterCount() != 2) continue;
+                                Class<?>[] pt = m.getParameterTypes();
+                                if (!pt[0].isEnum()) continue;
+                                s1 = m;
+                                AmLog.i(TAG, "fallback candidate " + m);
+                                break;
+                            }
+                            if (s1 != null) {
+                                resetPaneTransitionGuards(fController);
+                                s1.setAccessible(true);
+                                s1.invoke(fController, fTargetPane, null);
+                                AmLog.i(TAG, "fallback invoke target=" + fTargetName + " ok, pane now=" + paneValueOf(sessionForProbe, fController));
+                            }
+                        }
+                    } catch (Throwable t3) {
+                        AmLog.e(TAG, "ampp after probe FAILED", t3);
+                    }
+                }
+            }, 500);
+            return true;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ampp select pane on session FAILED " + paneName, t);
+            return false;
+        }
+    }
+
+    /** 读 PlayerMainFragment 的 j/k，不清。true 表示 s1 的转场还没结束。 */
+    private static boolean paneTransitionBusy(Object controller) {
+        try {
+            java.lang.reflect.Field jf = controller.getClass().getDeclaredField("j");
+            java.lang.reflect.Field kf = controller.getClass().getDeclaredField("k");
+            jf.setAccessible(true);
+            kf.setAccessible(true);
+            boolean busy = jf.getBoolean(controller) || kf.getBoolean(controller);
+            if (busy) {
+                AmLog.i(TAG, "ampp transition busy j=" + jf.getBoolean(controller)
+                        + " k=" + kf.getBoolean(controller));
+            }
+            return busy;
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    /** PlayerMainFragment 的过渡守卫。s1 只有在 j/k 都是 false 时才真正提交 pane 切换；
+     *  队列打开动画被快速关闭打断后，j/k 可能永远停在 true。 */
+    private static void resetPaneTransitionGuards(Object controller) {
+        try {
+            java.lang.reflect.Field jf = controller.getClass().getDeclaredField("j");
+            java.lang.reflect.Field kf = controller.getClass().getDeclaredField("k");
+            jf.setAccessible(true);
+            kf.setAccessible(true);
+            boolean j = jf.getBoolean(controller);
+            boolean k = kf.getBoolean(controller);
+            if (j || k) {
+                jf.setBoolean(controller, false);
+                kf.setBoolean(controller, false);
+                AmLog.i(TAG, "ampp guard reset j=" + j + " k=" + k + " -> false/false");
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ampp guard reset FAILED", t);
+        }
+    }
+
+    /** 读取当前真实 pane，优先 attached session。读不到返回 null。 */
+    private static String amppCurrentPaneName() {
+        try {
+            Class<?> c = Class.forName(
+                    "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
+            Object inst = c.getField("INSTANCE").get(null);
+            java.lang.reflect.Field sf = c.getDeclaredField("sessions");
+            sf.setAccessible(true);
+            Object map = sf.get(inst);
+            if (!(map instanceof java.util.Map)) return null;
+            Object fallback = null;
+            for (Object session : ((java.util.Map<?, ?>) map).values()) {
+                if (session == null) continue;
+                if (fallback == null) fallback = session;
+                if (!sessionAttached(session)) continue;
+                return paneNameOf(session);
+            }
+            if (fallback != null) return paneNameOf(fallback);
+        } catch (Throwable ignore) {
+        }
+        return null;
+    }
+
+    private static String paneNameOf(Object session) {
+        try {
+            java.lang.reflect.Field cf = session.getClass().getDeclaredField("controller");
+            cf.setAccessible(true);
+            Object controller = cf.get(session);
+            Object paneObj = paneValueOf(session, controller);
+            return paneObj instanceof Enum ? ((Enum<?>) paneObj).name() : null;
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
+    /** AM++ 的 session.paneField 本身是一个 java.lang.reflect.Field，
+     *  要拿它去 controller 上读，才是真正的 pane 枚举。之前把它当枚举，
+     *  所以 probe 一直 ClassCastException，ensure SONG 也永远读到 null。 */
+    private static Object paneValueOf(Object session, Object controller) throws Exception {
+        java.lang.reflect.Field holderF = session.getClass().getDeclaredField("paneField");
+        holderF.setAccessible(true);
+        Object holder = holderF.get(session);
+        if (holder instanceof java.lang.reflect.Field) {
+            java.lang.reflect.Field f = (java.lang.reflect.Field) holder;
+            f.setAccessible(true);
+            return f.get(controller);
+        }
+        return holder;
     }
 
     private static void collectByName(View v, String name, java.util.ArrayList<View> out) {
@@ -2831,6 +4005,8 @@ public class LandscapeCore {
 
     private static View findByIdName(View v, String name) {
         if (v == null) return null;
+        Object tag = v.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("amland_prewarm")) return null;
         if (name.equals(idName(v))) return v;
         if (name.startsWith("#")) {
             try {
@@ -2842,6 +4018,21 @@ public class LandscapeCore {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
                 View r = findByIdName(g.getChildAt(i), name);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    /** 预热的队列视图被打了标签，普通 findByIdName 会跳过整棵子树；
+     *  这里只给 prewarm 自己用，绕开跳过逻辑。 */
+    private static View findRaw(View v, String name) {
+        if (v == null) return null;
+        if (name.equals(idName(v))) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View r = findRaw(g.getChildAt(i), name);
                 if (r != null) return r;
             }
         }
@@ -2957,6 +4148,12 @@ public class LandscapeCore {
     // ===== 5.0 真·iPad 双栏：左列保留 AM 自己的队列页（迷你播放卡 + 三胶囊 + 播放控件），
     // 右列整块盖一层「播放队列 + 清除」的单段 header + 原生队列列表。=====
     private static boolean sIpqOn;
+    /** 开队列会话 token：异步 PixelCopy 回调回来时如果用户已经关了队列，不能再用旧帧开面板。 */
+    private static int sIpqOpenToken;
+    /** 每次 selectPane 的序号：旧的 500ms probe 回来时如果已经有新的切换，不能再按旧目标兜底。
+     *  典型竞态：开队列的 probe 在关队列之后才回来，看到 SONG 就强行补 QUEUE，把刚切好的 SONG 顶掉。 */
+    private static volatile int sPaneSelectSeq;
+    private static boolean sIpqCloseRevealed;
     private static int sIpqTries;
     private static java.lang.ref.WeakReference<ViewGroup> sIpqRvParent;
     private static android.view.ViewGroup.LayoutParams sIpqRvLp;
@@ -2988,6 +4185,21 @@ public class LandscapeCore {
     private static android.graphics.Bitmap sIpqFreezeBmp;
     private static boolean sIpqPaneAsked;
     private static int sIpqLeft = 0;
+    /** 用户收起歌词时左栏封面在整屏居中；开队列后要挪到左半边。
+     *  快照直接按目标位置裁切，第一帧就跟队列对齐，不等 AM 的转场。 */
+    private static int sIpqSnapDx = 0;
+
+    /** 进入队列前用户自己的歌词展开状态。队列内部切 SONG 时不能顺手把它改成 true，
+     *  否则用户主动收起的「只留封面」会在关队列后变回默认有歌词。 */
+    private static Boolean sLyricsBeforeQueue = null;
+
+    /** 队列打开时先盖住右栏歌词的灰色幕布：面板内容从右滑入，但幕布从第一帧就挡住歌词，
+     *  避免滑动过程中歌词从面板左边缘露出来。 */
+    private static java.lang.ref.WeakReference<View> sIpqCurtainRef;
+
+    /** ensureSongPane 只允许收尾一次。 */
+    private static boolean sIpqFinishScheduled;
+    private static boolean sIpqFinishArmed;
 
     /** PixelCopy 拍当前窗口（AM 的 ViewBackdrop 走不了软件 canvas，只能硬件截帧）。 */
     private static java.lang.ref.WeakReference<View> sIpqScrimRef;
@@ -3054,8 +4266,78 @@ public class LandscapeCore {
         return t + "|" + st;
     }
 
+    /** 队列期间右栏的灰色幕布：和面板同色，先于快照铺上，滑动时歌词不会从左边漏出来。 */
+    private static void ipqShowCurtain(View dec, int left) {
+        if (dec == null) return;
+        if (sIpqCurtainRef != null && sIpqCurtainRef.get() != null) return;
+        try {
+            int sw = dec.getWidth();
+            if (sw <= 0) return;
+            if (left < 0) left = 0;
+            if (left > sw) left = sw;
+            View curtain = new View(dec.getContext());
+            // 幕布原来是一块直角深灰，面板左上/左下是 24dp 圆角；面板盖上去后，
+            // 圆角缺口里就露出这块幕布，看起来像"r 角外面还有一层灰"。给幕布同样的
+            // 左侧圆角（颜色用面板同款渐变），缺口里就直接透出专辑背景。
+            float cd = dec.getResources().getDisplayMetrics().density;
+            float cr = 24f * cd;
+            android.graphics.drawable.GradientDrawable cgd =
+                    new android.graphics.drawable.GradientDrawable(
+                            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                            new int[]{0xF2505052, 0xF238383A});
+            cgd.setCornerRadii(new float[]{cr, cr, 0f, 0f, 0f, 0f, cr, cr});
+            curtain.setBackground(cgd);
+            curtain.setClickable(false);
+            curtain.setFocusable(false);
+            android.widget.FrameLayout.LayoutParams lp =
+                    new android.widget.FrameLayout.LayoutParams(sw - left,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.leftMargin = left;
+            ((ViewGroup) dec).addView(curtain, lp);
+            // PixelCopy 紧接着就要拍；先手动布局一帧，保证快照里幕布已经盖住歌词。
+            curtain.measure(android.view.View.MeasureSpec.makeMeasureSpec(
+                            sw - left, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(
+                            dec.getHeight(), android.view.View.MeasureSpec.EXACTLY));
+            curtain.layout(left, 0, sw, dec.getHeight());
+            sIpqCurtainRef = new java.lang.ref.WeakReference<View>(curtain);
+            AmLog.i(TAG, "ipq: curtain " + left + ".." + sw);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq curtain FAILED", t);
+        }
+    }
+
+    /** 关闭时把左半裁剪快照恢复成整屏原页面，盖住面板滑出的整段过程。 */
+    private static void ipqExpandSnapshot(View dec) {
+        try {
+            View sv = sIpqShotRef == null ? null : sIpqShotRef.get();
+            if (!(sv instanceof android.widget.ImageView) || dec == null) return;
+            android.widget.ImageView iv = (android.widget.ImageView) sv;
+            int w = dec.getWidth();
+            if (w <= 0) return;
+            ViewGroup.LayoutParams lp = iv.getLayoutParams();
+            if (lp != null && lp.width != w) {
+                lp.width = w;
+                iv.setLayoutParams(lp);
+            }
+            iv.setImageMatrix(new android.graphics.Matrix());
+            iv.setX(0f);
+            AmLog.i(TAG, "ipq: snapshot expanded to full w=" + w);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq expand snapshot FAILED", t);
+        }
+    }
+
+    private static void ipqHideCurtain() {
+        View c = sIpqCurtainRef == null ? null : sIpqCurtainRef.get();
+        if (c != null && c.getParent() instanceof ViewGroup) {
+            ((ViewGroup) c.getParent()).removeView(c);
+        }
+        sIpqCurtainRef = null;
+    }
+
     /** 开队列前先给左栏拍一张快照（PixelCopy），拍到再触发 AM 的 pane 切换。 */
-    private static void ipqFreezeThenOpen(final Activity a) {
+    private static void ipqFreezeThenOpen(final Activity a, final int token) {
         try {
             final View dec = a.getWindow().getDecorView();
             final int w = dec.getWidth();
@@ -3063,24 +4345,40 @@ public class LandscapeCore {
             int lw0 = sIpqLeft > 200 ? sIpqLeft : w;
             if (lw0 > w) lw0 = w;
             final int lw = lw0;
-            if (w <= 0 || h <= 0) { ipqOpenNow(a); return; }
+            if (w <= 0 || h <= 0) { ipqOpenNow(a, token); return; }
             final int cw = w;
+            final int dx = sIpqSnapDx <= 0 ? 0 : Math.min(sIpqSnapDx, Math.max(0, w - 200));
+            final int sw = Math.max(1, w - dx);
+            // 抓整屏再在 ImageView 里用矩阵裁出左半：这样关闭队列时可以把同一张快照
+            // 还原成整屏页面盖住面板滑出的空隙，右边不会再露出实时页形成竖缝。
             final android.graphics.Bitmap bmp =
-                    android.graphics.Bitmap.createBitmap(cw, h, android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
             android.os.Handler hd = new android.os.Handler(android.os.Looper.getMainLooper());
             android.view.PixelCopy.request(a.getWindow(), new android.graphics.Rect(0, 0, cw, h), bmp,
                     new android.view.PixelCopy.OnPixelCopyFinishedListener() {
                         public void onPixelCopyFinished(int r) {
                             try {
+                                // 用户开队列后立刻点 X 时，PixelCopy 回调可能晚于 closeIpq；
+                                // 这一帧已经不属于当前会话，直接丢掉，不能把面板/幕布又搭起来。
+                                if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) {
+                                    bmp.recycle();
+                                    AmLog.i(TAG, "ipq: stale snapshot dropped token=" + token
+                                            + " cur=" + sIpqOpenToken);
+                                    return;
+                                }
                                 if (r == android.view.PixelCopy.SUCCESS) {
                                     android.widget.ImageView iv = new android.widget.ImageView(dec.getContext());
-                                    iv.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
+                                    iv.setScaleType(android.widget.ImageView.ScaleType.MATRIX);
                                     iv.setImageBitmap(bmp);
+                                    android.graphics.Matrix mx = new android.graphics.Matrix();
+                                    mx.setTranslate(-dx, 0f);
+                                    iv.setImageMatrix(mx);
                                     ((ViewGroup) dec).addView(iv,
-                                            new android.widget.FrameLayout.LayoutParams(cw,
+                                            new android.widget.FrameLayout.LayoutParams(sw,
                                                     android.view.ViewGroup.LayoutParams.MATCH_PARENT));
                                     sIpqShotRef = new java.lang.ref.WeakReference<View>(iv);
-                                    AmLog.i(TAG, "ipq: full snapshot " + cw + "x" + h);
+                                    AmLog.i(TAG, "ipq: snapshot full=" + w + "x" + h
+                                            + " crop=" + sw + " dx=" + dx);
                                 } else {
                                     bmp.recycle();
                                     AmLog.i(TAG, "ipq: snapshot failed r=" + r);
@@ -3089,13 +4387,13 @@ public class LandscapeCore {
                             } catch (Throwable t) {
                                 AmLog.e(TAG, "ipq snapshot apply FAILED", t);
                             }
-                            ipqOpenNow(a);
+                            ipqOpenNow(a, token);
                         }
                     }, hd);
             AmLog.i(TAG, "ipq: snapshot requested " + cw + "x" + h);
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq snapshot FAILED", t);
-            ipqOpenNow(a);
+            ipqOpenNow(a, token);
         }
     }
 
@@ -3111,18 +4409,69 @@ public class LandscapeCore {
         }
     }
 
-    private static void ipqOpenNow(final Activity a) {
+    private static void ipqOpenNow(final Activity a, int token) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) {
+            AmLog.i(TAG, "ipq: stale open dropped token=" + token + " cur=" + sIpqOpenToken);
+            return;
+        }
         if (sIpqPaneAsked) return;
         sIpqPaneAsked = true;
         // 快照已经铺满全屏，现在把我们的侧栏叠上去（同帧完成，不会露底）
-        ipqEnsurePanel(a);
-        boolean ok = amppSelectPane("QUEUE");
-        AmLog.i(TAG, "ipq: open selectPane QUEUE ok=" + ok);
         View dec = a.getWindow().getDecorView();
         if (dec == null) { sIpqOn = false; return; }
+        // 快照盖着的这段时间里，底下的 AM 左栏可能正好在转场（封面会短暂跑到队列面板下面）。
+        // 先把真实左栏藏起来，等 SONG 回到左半边、位置确认后再显出来。
+        ipqHideLiveLeft(dec);
+        // 收起歌词的快照没有预先铺幕布，这里在快照之上补铺，再叠面板。
+        ipqShowCurtain(dec, sIpqLeft);
+        if (!ipqEnsurePanel(a)) {
+            ipqShowLiveLeft(dec);
+            ipqHideCurtain();
+            sIpqOn = false;
+            return;
+        }
+        if (sIpqPrewarmUsed) {
+            AmLog.i(TAG, "ipq: open via prewarm (skip selectPane QUEUE)");
+            dec.post(new Runnable() {
+                public void run() { ipqAttach(a, token); }
+            });
+            return;
+        }
+        boolean ok = amppSelectPane("QUEUE");
+        AmLog.i(TAG, "ipq: open selectPane QUEUE ok=" + ok);
+        if (!ok) ipqRetryQueueSelect(dec, token, 160L, false);
         dec.postDelayed(new Runnable() {
-            public void run() { ipqAttach(a); }
+            public void run() { ipqAttach(a, token); }
         }, 260);
+    }
+
+    /** 开队列时如果 AM 的 SONG 转场还没收尾，先不硬切 QUEUE（否则两套转场叠在一起，
+     *  左栏会留下双封面/队列页鬼影）。面板和快照已经遮住，等转场空闲再补切。 */
+    private static void ipqRetryQueueSelect(final View dec, final int token,
+                                            final long delay, final boolean force) {
+        if (dec == null) return;
+        // 列表已经搬进我们的侧栏后，AM 的 pane 必须留在 SONG，左边才是播放页。
+        // 否则延后的 QUEUE 重试会在用户点封面/转场复位 j/k 时突然成功，左栏瞬间
+        // 变成队列页的「历史记录 + 小封面」。
+        if (sIpqSongAsked) {
+            AmLog.i(TAG, "ipq: queue retry skipped (already back to SONG)");
+            return;
+        }
+        dec.postDelayed(new Runnable() {
+            public void run() {
+                if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+                if (sIpqSongAsked) {
+                    AmLog.i(TAG, "ipq: queue retry dropped (already back to SONG)");
+                    return;
+                }
+                if ("QUEUE".equals(amppCurrentPaneName())) return;
+                boolean ok = amppSelectPane("QUEUE", Boolean.FALSE, force);
+                AmLog.i(TAG, "ipq: queue select retry d=" + delay + " force=" + force + " ok=" + ok);
+                if (!ok && !force) {
+                    ipqRetryQueueSelect(dec, token, delay >= 700L ? 700L : delay * 2, delay >= 500L);
+                }
+            }
+        }, delay);
     }
 
     private static int sIpqSongTries;
@@ -3162,11 +4511,89 @@ public class LandscapeCore {
     /** AM 切回 SONG 后，左侧队列 sheet 有可能还压在播放页上面 —— 直接把它按掉。 */
     /** SONG 转场结束后统一收尾：藏队列页 + 找回大封面。 */
     private static void ipqFinishRestore(final View dec) {
-        if (!sIpqOn) return;
+        if (!sIpqOn || sIpqFinishScheduled) return;
+        sIpqFinishScheduled = true;
         ipqDumpTree(dec);
         ipqHideQueueRoot(dec);
+        boolean applied = amppSelectPane("SONG", Boolean.TRUE);
+        if (!applied) applied = amppApplyLyricsPresentation();
+        AmLog.i(TAG, "ipq: pane presentation restored=" + applied);
+        // 队列还开着时不要把真实左栏放出来：AM 的 SONG 左栏是整屏宽度的布局，
+        // 快照是为了对齐左半栏做过左裁的。一揭真实左栏，封面会从半栏位置突然跳到
+        // 整屏居中（被面板裁掉），同时露出第二份封面——就是「播放页自己移动」。
+        // 整个队列会话都保持快照；关闭时由 ipqRevealAfterSong 统一揭真实左栏。
         ipqForceArtwork(dec);
-        ipqUnfreeze(0);
+        AmLog.i(TAG, "ipq: queue open -> keep snapshot frozen");
+    }
+
+    /** 快照期间把真实左栏藏掉，避免 AM 的 SONG 转场在快照底下露出第二份封面。 */
+    private static void ipqHideLiveLeft(View dec) {
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            if (host == null) return;
+            sIpqHostRef = new java.lang.ref.WeakReference<View>(host);
+            sIpqHostA = host.getAlpha();
+            if (sIpqHostA <= 0.01f) sIpqHostA = 1f;
+            host.setAlpha(0f);
+            host.invalidate();
+            AmLog.i(TAG, "ipq: live left hidden a=" + sIpqHostA);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq hide live left FAILED", t);
+        }
+    }
+
+    private static void ipqShowLiveLeft(View dec) {
+        try {
+            View host = sIpqHostRef == null ? null : sIpqHostRef.get();
+            if (host == null) host = findByIdName(dec, "player_fragments_host");
+            if (host == null) return;
+            if (host.getVisibility() != View.VISIBLE) {
+                AmLog.i(TAG, "ipq: live left visibility " + host.getVisibility() + " -> VISIBLE");
+                host.setVisibility(View.VISIBLE);
+            }
+            if (host.getTranslationX() != 0f) {
+                host.animate().cancel();
+                host.setTranslationX(0f);
+            }
+            if (host.getTranslationY() != 0f) {
+                host.animate().cancel();
+                host.setTranslationY(0f);
+            }
+            host.setAlpha(sIpqHostA > 0.01f ? sIpqHostA : 1f);
+            try { host.setTransitionAlpha(1f); } catch (Throwable ignore) {}
+            host.invalidate();
+            AmLog.i(TAG, "ipq: live left shown vis=" + host.getVisibility()
+                    + " a=" + host.getAlpha() + " tx=" + host.getTranslationX());
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq show live left FAILED", t);
+        }
+        sIpqHostRef = null;
+        sIpqHostA = 1f;
+    }
+
+    /** AM++ 的 paneMotion 有时把整个左栏平移走，cover 仍 isShown 但已经压到队列面板下面。
+     *  这里只归零左栏根的位移，不碰封面内部的居中偏移。 */
+    private static void restoreLeftPaneGeometry(View dec) {
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            if (host != null) {
+                if (host.getVisibility() != View.VISIBLE) {
+                    AmLog.i(TAG, "ipq: left host visibility " + host.getVisibility() + " -> VISIBLE");
+                    host.setVisibility(View.VISIBLE);
+                }
+                if (host.getTranslationX() != 0f) {
+                    host.animate().cancel();
+                    host.setTranslationX(0f);
+                    AmLog.i(TAG, "ipq: left host translationX -> 0");
+                }
+                if (host.getAlpha() < 1f) {
+                    host.animate().cancel();
+                    host.setAlpha(1f);
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "restoreLeftPaneGeometry FAILED", t);
+        }
     }
 
     /** AM 回 SONG 后大封面有时 alpha 被压成 0，这里把它和祖先一起撬回可见。 */
@@ -3359,6 +4786,10 @@ public class LandscapeCore {
             }
             View ph = findByIdName(dec, "player_fragments_host");
             if (ph != null) {
+                if (ph.getVisibility() != View.VISIBLE) {
+                    AmLog.i(TAG, "sheet host visibility " + ph.getVisibility() + " -> VISIBLE");
+                    ph.setVisibility(View.VISIBLE);
+                }
                 if (ph.getAlpha() < 1f) ph.setAlpha(1f);
                 try { ph.setTransitionAlpha(1f); } catch (Throwable ignore) {}
             }
@@ -3465,26 +4896,40 @@ public class LandscapeCore {
         if (!sIpqOn) return;
         View img = findByIdName(dec, "fullplayerSongImage");
         int w = img == null ? 0 : img.getWidth();
-        if (w > 500 && img != null && img.isShown()) {
-            AmLog.i(TAG, "ipq: song pane confirmed w=" + w + " try=" + tries);
-            dec.postDelayed(new Runnable() {
-                public void run() { ipqFinishRestore(dec); }
-            }, 480);
+        boolean fitsLeft = true;
+        int[] loc = new int[]{0, 0};
+        if (img != null && sIpqLeft > 0) {
+            loc = inWin(img);
+            fitsLeft = loc[0] >= -20 && loc[0] + w <= sIpqLeft + 20;
+        }
+        long elapsed = android.os.SystemClock.uptimeMillis() - sIpqOpenAt;
+        // 必须等到封面真的回到左半边再撤快照。转场中的封面会短暂跑成很小的/压在队列下面的
+        // 中间态，这时候露出来就是用户看到的「慢半拍、封面又闪一下」。
+        if (w > 300 && img != null && img.isShown() && fitsLeft) {
+            AmLog.i(TAG, "ipq: song pane confirmed w=" + w + " @" + loc[0] + " try=" + tries);
+            if (!sIpqFinishArmed) {
+                sIpqFinishArmed = true;
+                dec.postDelayed(new Runnable() {
+                    public void run() { ipqFinishRestore(dec); }
+                }, 360);
+            }
             return;
         }
-        if (w > 500) {
-            // 大封面在，但被队列 sheet 盖着 —— 先不动，等 SONG 转场跑完再收尾
+        if (elapsed >= 2600L || tries >= 12) {
+            // 以前这里兜底揭真实左栏，但队列还开着，整屏宽的 SONG 左栏一露出来
+            // 就会跳到整屏居中、被面板裁掉，看起来就是播放页自己动了。
+            // 现在快照一直盖到关队列，兜底只把队列页藏掉，不再揭左栏。
+            AmLog.i(TAG, "ipq: song pane slow w=" + w + " @" + loc[0]
+                    + " elapsed=" + elapsed + " tries=" + tries + " -> keep snapshot");
+            ipqFinishRestore(dec);
+            return;
         }
-        if (tries < 3) {
-            boolean ok = amppSelectPane("SONG");
-            AmLog.i(TAG, "ipq: song pane retry " + (tries + 1) + " ok=" + ok + " w=" + w);
-            dec.postDelayed(new Runnable() {
-                public void run() { ensureSongPane(dec, tries + 1); }
-            }, 320);
-        } else {
-            AmLog.i(TAG, "ipq: song pane failed, w=" + w);
-            ipqUnfreeze(160);
-        }
+        boolean ok = amppSelectPane("SONG", Boolean.TRUE);
+        AmLog.i(TAG, "ipq: song pane retry " + (tries + 1) + " ok=" + ok
+                + " w=" + w + " @" + loc[0] + " elapsed=" + elapsed);
+        dec.postDelayed(new Runnable() {
+            public void run() { ensureSongPane(dec, tries + 1); }
+        }, 260);
     }
 
     private static void ipqUnfreeze(long delayMs) {
@@ -3524,6 +4969,7 @@ public class LandscapeCore {
     }
 
     private static void ipqDropFreeze() {
+        ipqHideCurtain();
         View sv = sIpqScrimRef == null ? null : sIpqScrimRef.get();
         if (sv != null && sv.getParent() instanceof ViewGroup) {
             ((ViewGroup) sv.getParent()).removeView(sv);
@@ -3545,8 +4991,32 @@ public class LandscapeCore {
         }
     }
 
+    /** 快照相对当前屏幕要左移多少：让封面中心落到队列态左半边的中心。
+     *  用户收起歌词时封面在整屏居中，这个位移会很大；展开歌词时只有几十像素。 */
+    private static int ipqComputeSnapDx(View dec) {
+        try {
+            if (dec == null || sIpqLeft <= 0) return 0;
+            // 歌词展开时左栏本来就在队列左侧，不要为了几十像素再裁一刀。
+            if (sLyricsBeforeQueue != Boolean.FALSE) return 0;
+            View img = findByIdName(dec, "fullplayerSongImage");
+            if (img == null || img.getWidth() <= 300) return 0;
+            int[] loc = inWin(img);
+            int center = loc[0] + img.getWidth() / 2;
+            // 左栏内容有约 16dp 内边距，封面中心不是严格的 sIpqLeft/2。
+            int pad = (int) (16f * dec.getResources().getDisplayMetrics().density);
+            int target = sIpqLeft / 2 + pad;
+            int dx = center - target;
+            if (dx <= 0) return 0;
+            if (dx > dec.getWidth() / 2) dx = dec.getWidth() / 2;
+            return dx;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq snap dx FAILED", t);
+            return 0;
+        }
+    }
+
     private static void startIpq(final Activity a) {
-        if (a == null || sIpqOn) return;
+        if (a == null || sIpqOn || sIpqClosing) return;
         try {
             android.content.res.Configuration cfg = a.getResources().getConfiguration();
             if (cfg.screenWidthDp < 600) {
@@ -3555,19 +5025,39 @@ public class LandscapeCore {
             }
         } catch (Throwable ignore) {}
         sIpqOn = true;
+        sIpqOpenToken++;
         sIpqTries = 0;
         sQueueOpen = true;
         sIpqPaneAsked = false;
         sIpqSongAsked = false;
+        sIpqFinishScheduled = false;
+        sIpqFinishArmed = false;
         sIpqOpenAt = android.os.SystemClock.uptimeMillis();
+        sIpqPrewarmRestored = false;
+        sLyricsBeforeQueue = amppLyricsExpanded();
+        AmLog.i(TAG, "ipq: lyrics before queue=" + sLyricsBeforeQueue);
+        sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null && sPrewarmRvRef.get() != null;
+        if (!sIpqPrewarmUsed && sPrewarmRootRef != null) {
+            AmLog.i(TAG, "ipq: drop prewarm (not ready)");
+            dropPrewarmFragment();
+        }
+        if (sIpqPrewarmUsed) AmLog.i(TAG, "ipq: using prewarm queue");
         if (sWide) widenQueueHost2(a, false);
         // 先量好右栏左边界（此刻还是 SONG 态，歌词列在最左边，量得准）
         sIpqLeft = a.getWindow().getDecorView().getWidth() / 2;
         View dec = a.getWindow().getDecorView();
         View lyrV = findByIdName(dec, "lyrics_main_content");
         View hostV = findByIdName(dec, "player_fragments_host");
+        if (sLyricsBeforeQueue == null) {
+            // 活动 session 取不到时按画面兜底：歌词列不可见就是用户收起了歌词。
+            sLyricsBeforeQueue = Boolean.valueOf(lyrV != null && lyrV.isShown() && lyrV.getWidth() > 200);
+            AmLog.i(TAG, "ipq: lyrics before queue inferred=" + sLyricsBeforeQueue);
+        }
         if (lyrV != null) {
-            int[] lw = inWin(lyrV);
+            // lyrics_main_content 自身可能带内边距，直接用它的 pane 根量，面板才能把整列歌词盖住。
+            View lyrPane = lyricsPaneRoot(lyrV);
+            View measure = lyrPane != null ? lyrPane : lyrV;
+            int[] lw = inWin(measure);
             if (lw[0] >= 900 && dec.getWidth() > 0 && lw[0] < dec.getWidth() - 400) sIpqLeft = lw[0];
         } else if (hostV != null) {
             int[] hw = inWin(hostV);
@@ -3575,19 +5065,34 @@ public class LandscapeCore {
                     * dec.getResources().getDisplayMetrics().density);
         }
         if (sIpqLeft > dec.getWidth() * 0.8f) sIpqLeft = dec.getWidth() / 2;
+        sIpqSnapDx = ipqComputeSnapDx(dec);
         forceSheetOpaque(dec);
-        AmLog.i(TAG, "ipq: left=" + sIpqLeft);
+        AmLog.i(TAG, "ipq: left=" + sIpqLeft + " snapDx=" + sIpqSnapDx);
+        // 歌词展开时才在快照前铺幕布，保证快照里右栏已经是灰的。
+        // 歌词收起时没有歌词可露，幕布要等快照拍完再铺：否则裁切左移会把幕布一起挪到封面上面。
+        if (sIpqSnapDx <= 0) ipqShowCurtain(dec, sIpqLeft);
         ipqCaptureCover(dec);
-        // 顺序很关键：先拍快照、再建面板。反过来的话面板会先露一帧，
-        // 随即被全屏快照盖住，等快照淡出时又"啪"地弹回来。
-        ipqFreezeThenOpen(a);
+        // 快照是整屏抓的，会把右下角「歌词/队列」两颗按钮一起拍进去。
+        // 队列打开后按钮会被隐藏并换到左栏右缘；关队列时快照淡出，快照里的旧按钮
+        // 和实时页的新按钮同屏，就成了"两组按钮"。拍之前先藏按钮，等一帧再拍。
+        hideFloatButtons(dec);
+        final int snapToken = sIpqOpenToken;
+        dec.postDelayed(new Runnable() {
+            public void run() {
+                if (snapToken != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+                // 顺序很关键：先拍快照、再建面板。反过来的话面板会先露一帧，
+                // 随即被全屏快照盖住，等快照淡出时又"啪"地弹回来。
+                ipqFreezeThenOpen(a, snapToken);
+            }
+        }, 48L);
     }
 
     private static boolean sIpqSongAsked;
+    private static boolean sIpqPrewarmRestored;
 
     /** 占位字要等列表真的长出第一行再撤，否则会先露出一块空黑，过一秒才"啪"地填满。 */
     private static void ipqRemovePlaceholderWhenReady(final android.widget.LinearLayout col,
-                                                      final View rv) {
+                                                      final View rv, final View dec) {
         if (col == null) return;
         final int[] tries = new int[]{0};
         final Runnable task = new Runnable() {
@@ -3598,18 +5103,32 @@ public class LandscapeCore {
                 if (n > 0) {
                     ipqRemovePlaceholder(col);
                     AmLog.i(TAG, "ipq: placeholder removed (rows=" + n + ")");
+                    if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
+                    else if (dec != null) ipqScheduleSong(dec);
                     return;
                 }
                 tries[0]++;
                 if (tries[0] > 25) {
                     ipqRemovePlaceholder(col);
                     AmLog.i(TAG, "ipq: placeholder removed (timeout)");
+                    if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
+                    else if (dec != null) ipqScheduleSong(dec);
                     return;
                 }
                 col.postDelayed(this, 100);
             }
         };
         col.post(task);
+    }
+
+    private static void ipqFinishRestorePrewarm(View dec) {
+        if (!sIpqOn || sIpqPrewarmRestored) return;
+        sIpqPrewarmRestored = true;
+        restoreFloatButtons();
+        ipqShowLiveLeft(dec);
+        ipqForceArtwork(dec);
+        ipqUnfreeze(0);
+        AmLog.i(TAG, "ipq: prewarm restore (left already SONG)");
     }
 
     private static void ipqRemovePlaceholder(android.widget.LinearLayout col) {
@@ -3625,11 +5144,11 @@ public class LandscapeCore {
         dec.postDelayed(new Runnable() {
             public void run() {
                 if (!sIpqOn) return;
-                boolean ok2 = amppSelectPane("SONG");
-                AmLog.i(TAG, "ipq: back to SONG ok=" + ok2);
+                boolean ok2 = amppSelectPane("SONG", Boolean.TRUE);
+                AmLog.i(TAG, "ipq: back to SONG (queue dual-pane) ok=" + ok2);
                 dec.postDelayed(new Runnable() {
                     public void run() {
-                        if (sIpqOn) amppSelectPane("SONG");
+                        if (sIpqOn) amppSelectPane("SONG", Boolean.TRUE);
                     }
                 }, 760);
                 dec.postDelayed(new Runnable() {
@@ -3694,8 +5213,8 @@ public class LandscapeCore {
         }
     }
 
-    private static void ipqAttach(final Activity a) {
-        if (!sIpqOn) return;
+    private static void ipqAttach(final Activity a, final int token) {
+        if (token != sIpqOpenToken || !sIpqOn) return;
         final Activity act = a == null ? sActivity : a;
         if (act == null) { sIpqOn = false; return; }
         final View dec = act.getWindow().getDecorView();
@@ -3703,15 +5222,22 @@ public class LandscapeCore {
         if (!ipqEnsurePanel(act)) { sIpqOn = false; return; }
         final android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
         if (col == null) { sIpqOn = false; return; }
-        final View rv = findByIdName(dec, "queue_main_content");
+        final View rv = sIpqPrewarmUsed
+                ? (sPrewarmRvRef == null ? null : sPrewarmRvRef.get())
+                : findByIdName(dec, "queue_main_content");
         if (rv == null) {
+            if (sIpqPrewarmUsed) {
+                AmLog.i(TAG, "ipq: prewarm rv lost, close");
+                closeIpq();
+                return;
+            }
             if (sIpqTries++ < 8) {
                 AmLog.i(TAG, "ipq: no rv yet try=" + sIpqTries);
                 // 只在很晚的时候补一次 selectPane。每 600ms 重放一次会把 AM 的
                 // pane 转场不断打断重来，超宽屏下转场慢，反而永远建不出队列页。
                 if (sIpqTries == 5) amppSelectPane("QUEUE");
                 dec.postDelayed(new Runnable() {
-                    public void run() { ipqAttach(act); }
+                    public void run() { ipqAttach(act, token); }
                 }, 600);
             } else {
                 AmLog.i(TAG, "ipq: give up, rv never appeared");
@@ -3721,6 +5247,7 @@ public class LandscapeCore {
             return;
         }
         try {
+            if (!sIpqPrewarmUsed) {
             // rv 还挂在原生队列面板里：先藏掉面板内的「历史记录/清除」，并夹紧它的绘制范围
             View panel = rv;
             for (int i = 0; i < 7; i++) {
@@ -3746,13 +5273,14 @@ public class LandscapeCore {
                 pg.setClipChildren(true);
                 pg.setClipToPadding(true);
             }
+            }
 
-            ipqRemovePlaceholderWhenReady(col, rv);
+            ipqRemovePlaceholderWhenReady(col, rv, dec);
 
             if (sIpqRvParent == null && rv.getParent() instanceof ViewGroup) {
                 sIpqRvParent = new java.lang.ref.WeakReference<ViewGroup>((ViewGroup) rv.getParent());
             }
-            ipqComputeQueueRoot(dec, col);
+            if (!sIpqPrewarmUsed) ipqComputeQueueRoot(dec, col);
 
             Object cur = rv.getParent();
             if (cur != col) {
@@ -3770,9 +5298,8 @@ public class LandscapeCore {
 
             hideFloatButtons(dec);
 
-            // 列表抢到手，立刻把 pane 切回 SONG：左栏恢复原生播放页，右栏由我们的侧栏接管
-            ipqScheduleSong(dec);
-
+            // 列表抢到手后不要立刻切 SONG：冷启动首开会打断队列页的首次布局/图片绑定。
+            // 等侧栏里真的长出第一行再切，等待期间由全屏快照 + 占位字撑住。
             AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight());
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq attach FAILED", t);
@@ -3814,18 +5341,22 @@ public class LandscapeCore {
             if (left <= 0 || left > sw * 0.8f) left = sw / 2;
             int colW = sw - left;
 
-            int bg = 0xFA121215;
             final int fg = 0xFFFFFFFF;
             int accent = 0xFFFF453A;
             int sub = 0x8CFFFFFF;
 
             android.widget.FrameLayout ov = new android.widget.FrameLayout(ctx);
+            // 自绘侧栏就是用户真正看到的队列面板：创建时直接用固定灰材质，
+            // 不要先铺深色再等 tick 改，否则会黑一下再变灰。
             android.graphics.drawable.GradientDrawable gd =
-                    new android.graphics.drawable.GradientDrawable();
-            gd.setColor(bg);
-            float r = 22f * d;
+                    new android.graphics.drawable.GradientDrawable(
+                            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                            new int[]{0xF2505052, 0xF238383A});
+            float r = 24f * d;
             gd.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
+            gd.setStroke((int) (1f * d), 0x1FFFFFFF);
             ov.setBackground(gd);
+            ov.setClipToOutline(true);
             android.widget.FrameLayout.LayoutParams f =
                     new android.widget.FrameLayout.LayoutParams(colW, sh);
             f.leftMargin = left;
@@ -3862,7 +5393,10 @@ public class LandscapeCore {
             clr.setPadding((int) (10f * d), (int) (10f * d), (int) (10f * d), (int) (10f * d));
             clr.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
-                    View cb = findByIdName(sActivity == null ? null : sActivity.getWindow().getDecorView(),
+                    View cb = sIpqPrewarmUsed && sPrewarmClearRef != null
+                            ? sPrewarmClearRef.get() : null;
+                    if (cb == null) cb = findByIdName(
+                            sActivity == null ? null : sActivity.getWindow().getDecorView(),
                             "clear_button");
                     if (cb != null) {
                         cb.setEnabled(true);
@@ -3910,11 +5444,14 @@ public class LandscapeCore {
             sIpqOv = new java.lang.ref.WeakReference<android.widget.FrameLayout>(ov);
             sIpqCol = new java.lang.ref.WeakReference<android.widget.LinearLayout>(col);
 
-            // 只做位移，不做淡入：淡入过程会把底下的 AM 转场透出来
-            ov.setTranslationX(200f);
+            // 背景先占住整个右栏（从第一帧就盖住歌词），只让内容从右侧滑进来。
+            // 以前整块面板从 +200px 滑入，滑动途中左边缘会露出一条歌词。
+            ov.setTranslationX(0f);
             ov.setAlpha(1f);
+            ov.setClipChildren(true);
+            col.setTranslationX(200f);
             ov.bringToFront();
-            ov.animate().translationX(0f).setDuration(260).start();
+            col.animate().translationX(0f).setDuration(260).start();
             AmLog.i(TAG, "ipq: panel shown at " + left + " col=" + colW + "x" + sh);
             return true;
         } catch (Throwable t) {
@@ -3923,9 +5460,69 @@ public class LandscapeCore {
         }
     }
 
+    private static boolean sIpqClosing;
+
     private static void closeIpq() {
+        if (sIpqClosing) return;
+        // 让所有还没回来的开队列回调作废，尤其是 open 后立刻点 X 的 PixelCopy 帧。
+        sIpqOpenToken++;
+        final int closeToken = sIpqOpenToken;
         if (!sIpqOn && sIpqOv == null && sIpqCol == null) return;
+        final boolean prewarm = sIpqPrewarmUsed;
+        final android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
+        boolean animate = ov != null
+                && ov.getParent() instanceof ViewGroup
+                && ov.getWidth() > 0
+                && !sRestoring && sWant;
         sIpqOn = false;
+        sQueueOpen = false;
+        sIpqCloseRevealed = false;
+        // 关队列时不要立刻把真实左栏放出来：AM 还是 QUEUE，放出来会先闪一下队列页。
+        // 快照继续盖着，等 closeIpqNow 把 pane 真正切回 SONG 再揭。
+        final View dec0 = sActivity == null ? null : sActivity.getWindow().getDecorView();
+        ipqHideCurtain();
+        // 面板滑出时快照要从「左半裁剪」恢复成整屏页面，把面板身后和右边缘一起盖住。
+        if (dec0 != null) ipqExpandSnapshot(dec0);
+        if (!animate) {
+            closeIpqNow(prewarm, false, closeToken);
+            return;
+        }
+        // 收回也走一段反向位移：面板向右滑出，滑完再真正拆视图。
+        // 不做淡出，避免滑出过程中透出底层 AM 的转场。
+        sIpqClosing = true;
+        // 不在关闭动画开始时切 SONG：快速点 X 时 AM 的 QUEUE 过渡可能还在跑，
+        // 这一下会把过渡打断，等面板拆掉后再切（closeIpqNow）。
+        try {
+            final Runnable finish = new Runnable() {
+                public void run() {
+                    if (!sIpqClosing) return;
+                    sIpqClosing = false;
+                    closeIpqNow(prewarm, true, closeToken);
+                }
+            };
+            // 不再横向滑出：面板左缘滑过屏幕时，即使只有 90ms，也会被看成一条
+            // 灰色竖条/隔断。改成原位淡出，面板边缘不动，背后是整屏快照，不会露缝。
+            ov.animate().alpha(0f)
+                    .setDuration(120L)
+                    .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                    .withEndAction(finish).start();
+            // 动画被打断/视图被摘走时兜底，避免 sIpqClosing 卡死。
+            ov.postDelayed(finish, 140L);
+            AmLog.i(TAG, "ipq: closing animate");
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: closing animate FAILED", t);
+            sIpqClosing = false;
+            closeIpqNow(prewarm, false, closeToken);
+        }
+    }
+
+    private static void closeIpqNow(boolean prewarm, boolean paneAlready, int closeToken) {
+        final Boolean lyricsWant = sLyricsBeforeQueue;
+        ipqHideCurtain();
+        final View decNow = sActivity == null ? null : sActivity.getWindow().getDecorView();
+        if (decNow != null) ipqExpandSnapshot(decNow);
+        // 先不揭真实左栏、也不撤快照：这一刻 AM 往往还是 QUEUE，揭开会露出队列页左半边。
+        // ipqReassertSong 里会等 pane 真变 SONG 后再 ipqShowLiveLeft + ipqUnfreeze。
         try {
             View rv = findInsideNullable(sIpqCol == null ? null : sIpqCol.get());
             if (rv != null) {
@@ -3956,7 +5553,7 @@ public class LandscapeCore {
                 panel.setClipChildren(sIpqPanelClipC);
                 panel.setClipToPadding(sIpqPanelClipTP);
             }
-            ipqDropFreeze();
+            // ipqDropFreeze 只在确认 SONG 后做；这里先保留快照，避免露出 QUEUE 左栏。
             restoreFloatButtons();
             AmLog.i(TAG, "ipq: closed");
         } catch (Throwable t) {
@@ -3964,6 +5561,7 @@ public class LandscapeCore {
         }
         sIpqOv = null;
         sIpqCol = null;
+        sIpqClosing = false;
         sIpqRvParent = null;
         sIpqRvLp = null;
         sIpqRvIdx = -1;
@@ -3971,20 +5569,115 @@ public class LandscapeCore {
         sIpqHistVis = -1;
         sIpqPanelRef = null;
         sIpqSongAsked = false;
+        sIpqPrewarmUsed = false;
+        sIpqPrewarmRestored = false;
         sQueueOpen = false;
-        amppSelectPane("SONG");
-        final View dec = sActivity == null ? null : sActivity.getWindow().getDecorView();
+        sIpqFinishScheduled = false;
+        sIpqFinishArmed = false;
+        // 面板拆掉的同一帧就尝试换回真实左栏。之前等 80ms，面板已经滑走、
+        // 快照只盖住左半，右边先露出整屏实时页，中间会有一道明显的竖缝。
+        if (decNow != null) ipqRevealAfterSong(decNow, closeToken, false);
+        // 关键：把进入队列前的歌词状态原样还回去。用户主动收起的「只留封面」不能被 AM++ 的 SONG 默认展开覆盖。
+        // 不在这里调：closeIpqNow 结束时统一重试，避开刚被 QUEUE 过渡吞掉的那一帧。
+        repairLandscapeLyrics(sActivity, "close");
+        final View dec = decNow;
         if (dec != null) {
+            restoreLeftPaneGeometry(dec);
+            normalizeBottomButtons();
             dec.postDelayed(new Runnable() {
-                public void run() { ipqForceArtwork(dec); }
+                public void run() {
+                    ipqForceArtwork(dec);
+                    restoreLeftPaneGeometry(dec);
+                    normalizeBottomButtons();
+                    repairLandscapeLyrics(sActivity, "close+300");
+                }
             }, 300);
             dec.postDelayed(new Runnable() {
-                public void run() { ipqForceArtwork(dec); }
+                public void run() {
+                    ipqForceArtwork(dec);
+                    restoreLeftPaneGeometry(dec);
+                    normalizeBottomButtons();
+                    repairLandscapeLyrics(sActivity, "close+900");
+                }
             }, 900);
             dec.postDelayed(new Runnable() {
                 public void run() { ipqForceArtwork(dec); }
             }, 1600);
         }
+        sLyricsBeforeQueue = null;
+        sIpqSnapDx = 0;
+        ipqReassertSong(lyricsWant, closeToken, decNow);
+        ipqScheduleRevealAfterSong(decNow, closeToken);
+    }
+
+    /** 快照现在会盖到 pane 真正变 SONG 为止。队列页左半边不能提前露。 */
+    private static void ipqRevealAfterSong(View dec, int closeToken, boolean force) {
+        if (sIpqCloseRevealed || sIpqOn || sIpqClosing || sIpqOpenToken != closeToken) return;
+        String pane = amppCurrentPaneName();
+        if (!force && !"SONG".equals(pane)) return;
+        sIpqCloseRevealed = true;
+        ipqShowLiveLeft(dec);
+        restoreLeftPaneGeometry(dec);
+        ipqForceArtwork(dec);
+        // 之前这里是 ipqUnfreeze(0)：快照淡出 220ms，期间旧快照里的歌词和真实左栏歌词
+        // 会并排重叠（快照为了对齐封面被左裁过，歌词整体偏左）。pane 已经是 SONG 了，
+        // 直接撤掉快照，硬切一帧，比双歌词幽灵更干净。
+        ipqDropFreeze();
+        AmLog.i(TAG, "ipq: close reveal pane=" + pane + " force=" + force);
+    }
+
+    private static void ipqScheduleRevealAfterSong(final View dec, final int closeToken) {
+        if (dec == null) return;
+        final long[] delays = new long[]{80L, 160L, 260L, 420L, 700L, 1100L, 1600L};
+        for (int i = 0; i < delays.length; i++) {
+            final boolean force = i == delays.length - 1;
+            dec.postDelayed(new Runnable() {
+                public void run() { ipqRevealAfterSong(dec, closeToken, force); }
+            }, delays[i]);
+        }
+    }
+
+    /** 关闭队列后把 AM 真正切回 SONG。快速点 X 时，close 开始时那次 SONG 调用
+     *  经常被还在跑的 QUEUE 过渡覆盖，所以面板拆掉后再补一次，并在 300/900ms 重试。 */
+    private static void ipqReassertSong(final Boolean lyricsWant, final int closeToken,
+                                        final View dec) {
+        if (sIpqOn || sIpqClosing || sIpqOpenToken != closeToken) return;
+        if (ipqEnsureSongPane(lyricsWant, "close")) {
+            AmLog.i(TAG, "ipq: reassert SONG after close lyrics=" + lyricsWant);
+        }
+        if (dec == null) return;
+        dec.postDelayed(new Runnable() {
+            public void run() {
+                if (sIpqOn || sIpqClosing || sIpqOpenToken != closeToken) return;
+                ipqEnsureSongPane(lyricsWant, "+300");
+            }
+        }, 300L);
+        dec.postDelayed(new Runnable() {
+            public void run() {
+                if (sIpqOn || sIpqClosing || sIpqOpenToken != closeToken) return;
+                ipqEnsureSongPane(lyricsWant, "+900");
+            }
+        }, 900L);
+    }
+
+    /** 当前已是 SONG 就只重算 presentation；只有还停在 QUEUE 时才再 selectPane。
+     *  同 pane 反复 selectPane 会触发 AM++ 再做一次转场，左栏反而被淡出。 */
+    private static boolean ipqEnsureSongPane(Boolean lyricsWant, String why) {
+        String pane = amppCurrentPaneName();
+        if (!"SONG".equals(pane)) {
+            // 第一次和 +300 只让路，等 AM 自己的 QUEUE 转场收尾；+900 才强清 j/k 兜底。
+            boolean force = "+900".equals(why);
+            boolean ok = amppSelectPane("SONG", lyricsWant, force);
+            if (!ok && "SONG".equals(amppCurrentPaneName())) {
+                amppApplyLyricsPresentation();
+            }
+            AmLog.i(TAG, "ipq: ensure SONG(" + why + ") pane=" + pane
+                    + " select=" + ok + " force=" + force);
+            return ok;
+        }
+        boolean applied = amppApplyLyricsPresentation();
+        AmLog.i(TAG, "ipq: ensure SONG(" + why + ") pane=SONG apply=" + applied);
+        return applied;
     }
 
     private static View findInsideNullable(android.widget.LinearLayout col) {
@@ -4269,6 +5962,8 @@ public class LandscapeCore {
                 sRestoring = false;
             }
             sAppliedLandscape = false;
+            if (!sIpqOn) dropPrewarmFragment();
+            sPrewarmFailed = false;
         } catch (Throwable t) {
             AmLog.e(TAG, "forcePortrait FAILED", t);
         }
