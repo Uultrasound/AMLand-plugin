@@ -1,0 +1,30 @@
+name: Publish AMLand 1.1.0 release
+
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-1.1.0.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create release and upload asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          curl -fsSL 'https://aka.doubaocdn.com/s/GAm7JqPcjU' -o /tmp/amland-1.1.0.zip
+          gh release create v1.1.0 /tmp/amland-1.1.0.zip --target 9c9a494c8cbf78fcda47f3d5272873e85efc251a --title 'AMLand 1.1.0' --notes '1.1.0：版本号升级，功能与 1.0.44 一致。\n\n- 收回队列改为原位淡出 120ms，不再出现灰色隔断\n- 队列会话保持整屏快照，不再出现页面自移、两份封面\n- K80U 高密度播放行、徽标缩放、底部安全区适配\n\n安装包：amland-1.1.0.zip（versionCode 1100）'
+          git rm --quiet .github/workflows/publish-1.1.0.yml
+          git config user.name 'Uultrasound'
+          git config user.email '362377613+Uultrasound@users.noreply.github.com'
+          git add .github/workflows/publish-1.1.0.yml
+          git commit -m 'chore: remove one-off 1.1.0 publish workflow'
+          git push origin main
