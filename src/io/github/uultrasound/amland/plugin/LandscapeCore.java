@@ -662,6 +662,27 @@ public class LandscapeCore {
         return null;
     }
 
+    /** 按封面实际位置判断用户当前是不是「歌词展开」布局。
+     *  反射字段偶尔会停在 true 但界面仍是整屏播放页，这时不能再信字段：
+     *  整屏时封面中心约在 0.5 屏宽，展开歌词后会被 AM++ 推到约 0.26 屏宽。 */
+    private static boolean ipqLyricsExpandedByGeometry(View dec) {
+        try {
+            if (dec == null || dec.getWidth() <= 0) return false;
+            View art = findByIdName(dec, "fullplayerSongImage");
+            if (art == null || art.getWidth() <= 0) return false;
+            int[] loc = new int[2];
+            art.getLocationInWindow(loc);
+            int center = loc[0] + art.getWidth() / 2;
+            boolean expanded = center < dec.getWidth() * 0.42f;
+            AmLog.i(TAG, "ipq: lyrics geometry center=" + center
+                    + "/" + dec.getWidth() + " expanded=" + expanded);
+            return expanded;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: lyrics geometry FAILED", t);
+            return false;
+        }
+    }
+
     private static Boolean amppLyricsExpanded() {
         try {
             Class<?> c = Class.forName(
@@ -700,6 +721,10 @@ public class LandscapeCore {
 
     /** 让 AM++ 按它自己的 paneMotion 重算左右栏位置和右栏可见性。 */
     private static boolean amppApplyLyricsPresentation() {
+        return amppApplyLyricsPresentation(false);
+    }
+
+    private static boolean amppApplyLyricsPresentation(boolean animate) {
         try {
             Class<?> c = Class.forName(
                     "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
@@ -725,8 +750,8 @@ public class LandscapeCore {
                 java.lang.reflect.Method m = session.getClass()
                         .getDeclaredMethod("applyPanePresentation", Boolean.TYPE);
                 m.setAccessible(true);
-                m.invoke(session, Boolean.FALSE);
-                AmLog.i(TAG, "ampp applyPanePresentation ok");
+                m.invoke(session, Boolean.valueOf(animate));
+                AmLog.i(TAG, "ampp applyPanePresentation ok animate=" + animate);
                 return true;
             }
             if (first != null) {
@@ -742,14 +767,48 @@ public class LandscapeCore {
                 java.lang.reflect.Method m = first.getClass()
                         .getDeclaredMethod("applyPanePresentation", Boolean.TYPE);
                 m.setAccessible(true);
-                m.invoke(first, Boolean.FALSE);
-                AmLog.i(TAG, "ampp applyPanePresentation ok (fallback)");
+                m.invoke(first, Boolean.valueOf(animate));
+                AmLog.i(TAG, "ampp applyPanePresentation ok (fallback) animate=" + animate);
                 return true;
             }
         } catch (Throwable t) {
             AmLog.e(TAG, "ampp applyPanePresentation FAILED", t);
         }
         return false;
+    }
+
+    /** 直接改 AM++ 的 lyricsExpanded 并让它重算 pane 呈现。
+     *  不调用 selectPane：同一 pane 反复 select 会触发整套转场，左栏会闪。 */
+    private static boolean amppSetLyricsExpanded(boolean want) {
+        return amppSetLyricsExpanded(want, false);
+    }
+
+    private static boolean amppSetLyricsExpanded(boolean want, boolean animate) {
+        try {
+            Class<?> c = Class.forName(
+                    "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
+            Object inst = c.getField("INSTANCE").get(null);
+            java.lang.reflect.Field sf = c.getDeclaredField("sessions");
+            sf.setAccessible(true);
+            Object map = sf.get(inst);
+            if (!(map instanceof java.util.Map)) return false;
+            boolean found = false;
+            for (Object session : ((java.util.Map<?, ?>) map).values()) {
+                if (session == null || !sessionAttached(session)) continue;
+                java.lang.reflect.Field le = session.getClass().getDeclaredField("lyricsExpanded");
+                le.setAccessible(true);
+                le.setBoolean(session, want);
+                found = true;
+                AmLog.i(TAG, "ipq: lyricsExpanded -> " + want);
+            }
+            if (!found) return false;
+            boolean ok = amppApplyLyricsPresentation(animate);
+            AmLog.i(TAG, "ipq: lyrics apply -> " + want + " ok=" + ok + " animate=" + animate);
+            return ok;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: set lyricsExpanded FAILED " + want, t);
+            return false;
+        }
     }
 
     private static long sLastLyricsRepairAt = -1L;
@@ -773,7 +832,7 @@ public class LandscapeCore {
         AmLog.i(TAG, "lyrics repair(" + why + ") expanded=" + expanded + " apply=" + applied);
         // AM++ 不在/反射失败时的兜底：至少把歌词列本身和它的根恢复绘制。
         View host = id(a, "player_fragments_host");
-        if (host != null && host.getTranslationX() != 0f) {
+        if (host != null && host.getTranslationX() != 0f && !ipqReturnAnimating()) {
             host.animate().cancel();
             host.setTranslationX(0f);
         }
@@ -1427,14 +1486,10 @@ public class LandscapeCore {
         sIpqPanelRef = null;
         sIpqQRootRef = null;
         sIpqQRootVis = -1;
-        sIpqShotRef = null;
-        sIpqScrimRef = null;
-        sIpqFreezeRef = null;
         sIpqSongAsked = false;
         sIpqPaneAsked = false;
         sIpqFinishScheduled = false;
         sIpqFinishArmed = false;
-        ipqHideCurtain();
     }
 
     /** 视图树被 AM 重建后：把我们记着的旧引用清空，并把 AM 拉回 SONG 态，别让它自己弹出原生队列页。 */
@@ -1799,6 +1854,7 @@ public class LandscapeCore {
 
     private static void queueTweak(Activity a) {
         ensureTapProxy(a);
+        maybePrewarmQueue(a);
         autoCaptureQueue(a);
         if (!QUEUE_DOCK_ENABLED) return;
         if (!sDockEnabled) {
@@ -2443,6 +2499,8 @@ public class LandscapeCore {
     private static boolean sPrewarmUsed;
     private static boolean sPrewarmFailed;
     private static boolean sIpqPrewarmUsed;
+    /** 预热还在加载时，先开我们的面板并等它，不要退回 AM QUEUE pane。 */
+    private static boolean sIpqPrewarmWait;
 
     /** 横屏稳定 1.2s 后在屏幕外把 AM 原生队列 fragment 先建好，让第一次点队列直接复用。
      *  预热视图打在 player_fragments_host 里并整体平移到屏幕外，alpha 0.01，
@@ -2559,16 +2617,32 @@ public class LandscapeCore {
                     if (v instanceof View && ((View) v).getWidth() > 0) parentView = (View) v;
                 } catch (Throwable ignore) {}
             }
-            if (parent == null || !(parentView instanceof ViewGroup)) {
+            if (parent == null) {
                 AmLog.i(TAG, "prewarm: parent not found fm=" + fm + " list="
                         + fragNames(findFragmentList(fm)));
                 sPrewarmFailed = true;
                 return;
             }
-            ViewGroup pv = (ViewGroup) parentView;
+            // 优先挂播放页父容器；它量不出来时退回 DecorView，避免整条预热因为
+            // 父 view 还没测量就直接失败。
+            ViewGroup pv = null;
+            if (parentView instanceof ViewGroup
+                    && ((ViewGroup) parentView).getWidth() >= 400
+                    && ((ViewGroup) parentView).getHeight() >= 400) {
+                pv = (ViewGroup) parentView;
+            } else if (dec instanceof ViewGroup) {
+                pv = (ViewGroup) dec;
+            }
+            if (pv == null) {
+                AmLog.i(TAG, "prewarm: no usable container parentView=" + parentView);
+                sPrewarmFailed = true;
+                return;
+            }
             int w = pv.getWidth();
             int h = pv.getHeight();
             if (w < 400 || h < 400) return;
+            AmLog.i(TAG, "prewarm: container=" + (pv == dec ? "decor" : "player")
+                    + " " + w + "x" + h);
 
             android.widget.FrameLayout root = new android.widget.FrameLayout(a);
             root.setTag("amland_prewarm");
@@ -2602,24 +2676,55 @@ public class LandscapeCore {
             } catch (Throwable ignore) {}
 
             Object cfm = parent.getClass().getMethod("getChildFragmentManager").invoke(parent);
-            Object tx = cfm.getClass().getMethod("beginTransaction").invoke(cfm);
+            // R8 把 FragmentTransaction 的 beginTransaction/add/commit 名字全抹了。
+            // 直接 new 事务类，再按参数形态找 add/commit，不再依赖被混淆的方法名。
+            Class<?> txCls = null;
+            for (String cn : new String[]{"androidx.fragment.app.a",
+                    "androidx.fragment.app.C1522a",
+                    "androidx.fragment.app.FragmentTransaction"}) {
+                try { txCls = Class.forName(cn, false, a.getClassLoader()); break; }
+                catch (Throwable ignore) {}
+            }
+            if (txCls == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
+            Object tx = null;
+            for (java.lang.reflect.Constructor<?> ctor : txCls.getDeclaredConstructors()) {
+                Class<?>[] ps = ctor.getParameterTypes();
+                if (ps.length == 1 && ps[0].isAssignableFrom(cfm.getClass())) {
+                    ctor.setAccessible(true);
+                    tx = ctor.newInstance(cfm);
+                    break;
+                }
+            }
+            if (tx == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
             Method add = null;
-            for (Method m : tx.getClass().getMethods()) {
-                if (!"add".equals(m.getName()) || m.getParameterTypes().length != 3) continue;
-                if (m.getParameterTypes()[0] != Integer.TYPE) continue;
-                add = m;
-                break;
+            for (Method m : txCls.getMethods()) {
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 4 && ps[0] == Integer.TYPE && ps[2] == String.class
+                        && ps[3] == Integer.TYPE && ps[1].isInstance(frag)) {
+                    add = m; break;
+                }
             }
             if (add == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
-            add.invoke(tx, root.getId(), frag, "amland_prewarm");
+            add.invoke(tx, root.getId(), frag, "amland_prewarm", 1);
             boolean committed = false;
-            try {
-                tx.getClass().getMethod("commitNowAllowingStateLoss").invoke(tx);
-                committed = true;
-            } catch (Throwable ignore) {}
-            if (!committed) {
-                tx.getClass().getMethod("commitAllowingStateLoss").invoke(tx);
+            for (Method m : txCls.getMethods()) {
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 1 && ps[0] == Boolean.TYPE) {
+                    m.invoke(tx, true);
+                    committed = true;
+                    break;
+                }
             }
+            if (!committed) {
+                for (Method m : txCls.getMethods()) {
+                    if (m.getParameterTypes().length == 0 && m.getReturnType() == Void.TYPE) {
+                        m.invoke(tx);
+                        committed = true;
+                        break;
+                    }
+                }
+            }
+            if (!committed) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
             sPrewarmFragRef = new java.lang.ref.WeakReference<Object>(frag);
             AmLog.i(TAG, "prewarm: fragment added parent=" + parent.getClass().getSimpleName()
                     + " root=" + w + "x" + h);
@@ -4181,31 +4286,23 @@ public class LandscapeCore {
         closeIpq();
     }
 
-    private static java.lang.ref.WeakReference<View> sIpqFreezeRef;
-    private static android.graphics.Bitmap sIpqFreezeBmp;
     private static boolean sIpqPaneAsked;
     private static int sIpqLeft = 0;
-    /** 用户收起歌词时左栏封面在整屏居中；开队列后要挪到左半边。
-     *  快照直接按目标位置裁切，第一帧就跟队列对齐，不等 AM 的转场。 */
-    private static int sIpqSnapDx = 0;
-
     /** 进入队列前用户自己的歌词展开状态。队列内部切 SONG 时不能顺手把它改成 true，
      *  否则用户主动收起的「只留封面」会在关队列后变回默认有歌词。 */
     private static Boolean sLyricsBeforeQueue = null;
-
-    /** 队列打开时先盖住右栏歌词的灰色幕布：面板内容从右滑入，但幕布从第一帧就挡住歌词，
-     *  避免滑动过程中歌词从面板左边缘露出来。 */
-    private static java.lang.ref.WeakReference<View> sIpqCurtainRef;
 
     /** ensureSongPane 只允许收尾一次。 */
     private static boolean sIpqFinishScheduled;
     private static boolean sIpqFinishArmed;
 
     /** PixelCopy 拍当前窗口（AM 的 ViewBackdrop 走不了软件 canvas，只能硬件截帧）。 */
-    private static java.lang.ref.WeakReference<View> sIpqScrimRef;
-
-    /** 左栏定格图：拍一张左栏的真实像素盖上去，挡掉 AM 的转场位移，又不是纯黑糊脸。 */
-    private static java.lang.ref.WeakReference<View> sIpqShotRef;
+    /** 队列稳定后如果 AM 正在播动态封面，把真实左栏按快照同样的 -dx 平移，
+     *  再在快照上给封面位置挖一个透明洞，让 TextureView 的动态画面透出来。
+     *  这样静态 UI 仍然由快照锁住，封面不再被整块焊死。 */
+    private static boolean sIpqArtShifted;
+    /** 队列里为了只透出封面，把实时页其它文字/按钮临时藏掉。 */
+    private static java.util.HashMap<View, Integer> sIpqIsoVis;
 
     /** AM 在 fragment 销毁时会把封面 Bitmap recycle 掉，视图还在但 onDraw 直接跳过。
      *  这里自己留一份拷贝，回 SONG 后原图没了就把它塞回去。 */
@@ -4231,28 +4328,7 @@ public class LandscapeCore {
     }
 
     /** 开队列前把当前正常封面拷一份（只在封面真的能画的时候更新）。 */
-    private static void ipqCaptureCover(View dec) {
-        try {
-            String key = ipqSongKey(dec);
-            View iv = findByIdName(dec, "artwork_image");
-            if (!(iv instanceof android.widget.ImageView)) return;
-            android.graphics.drawable.Drawable d =
-                    ((android.widget.ImageView) iv).getDrawable();
-            android.graphics.Bitmap b = ipqBitmapOf(d);
-            if (b == null || b.isRecycled() || b.getWidth() < 200) {
-                AmLog.i(TAG, "ipq: cover capture skipped (bitmap " + (b == null ? "null"
-                        : (b.isRecycled() ? "recycled" : b.getWidth() + "x" + b.getHeight())) + ")");
-                return;
-            }
-            if (sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) sIpqCoverBmp.recycle();
-            sIpqCoverBmp = b.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
-            sIpqCoverKey = key;
-            AmLog.i(TAG, "ipq: cover cached " + sIpqCoverBmp.getWidth()
-                    + "x" + sIpqCoverBmp.getHeight() + " key=" + key);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq: cover capture FAILED", t);
-        }
-    }
+    
 
     private static String ipqSongKey(View dec) {
         String t = "";
@@ -4267,212 +4343,192 @@ public class LandscapeCore {
     }
 
     /** 队列期间右栏的灰色幕布：和面板同色，先于快照铺上，滑动时歌词不会从左边漏出来。 */
-    private static void ipqShowCurtain(View dec, int left) {
-        if (dec == null) return;
-        if (sIpqCurtainRef != null && sIpqCurtainRef.get() != null) return;
-        try {
-            int sw = dec.getWidth();
-            if (sw <= 0) return;
-            if (left < 0) left = 0;
-            if (left > sw) left = sw;
-            View curtain = new View(dec.getContext());
-            // 幕布原来是一块直角深灰，面板左上/左下是 24dp 圆角；面板盖上去后，
-            // 圆角缺口里就露出这块幕布，看起来像"r 角外面还有一层灰"。给幕布同样的
-            // 左侧圆角（颜色用面板同款渐变），缺口里就直接透出专辑背景。
-            float cd = dec.getResources().getDisplayMetrics().density;
-            float cr = 24f * cd;
-            android.graphics.drawable.GradientDrawable cgd =
-                    new android.graphics.drawable.GradientDrawable(
-                            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                            new int[]{0xF2505052, 0xF238383A});
-            cgd.setCornerRadii(new float[]{cr, cr, 0f, 0f, 0f, 0f, cr, cr});
-            curtain.setBackground(cgd);
-            curtain.setClickable(false);
-            curtain.setFocusable(false);
-            android.widget.FrameLayout.LayoutParams lp =
-                    new android.widget.FrameLayout.LayoutParams(sw - left,
-                            android.view.ViewGroup.LayoutParams.MATCH_PARENT);
-            lp.leftMargin = left;
-            ((ViewGroup) dec).addView(curtain, lp);
-            // PixelCopy 紧接着就要拍；先手动布局一帧，保证快照里幕布已经盖住歌词。
-            curtain.measure(android.view.View.MeasureSpec.makeMeasureSpec(
-                            sw - left, android.view.View.MeasureSpec.EXACTLY),
-                    android.view.View.MeasureSpec.makeMeasureSpec(
-                            dec.getHeight(), android.view.View.MeasureSpec.EXACTLY));
-            curtain.layout(left, 0, sw, dec.getHeight());
-            sIpqCurtainRef = new java.lang.ref.WeakReference<View>(curtain);
-            AmLog.i(TAG, "ipq: curtain " + left + ".." + sw);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq curtain FAILED", t);
-        }
-    }
+    
 
     /** 关闭时把左半裁剪快照恢复成整屏原页面，盖住面板滑出的整段过程。 */
-    private static void ipqExpandSnapshot(View dec) {
-        try {
-            View sv = sIpqShotRef == null ? null : sIpqShotRef.get();
-            if (!(sv instanceof android.widget.ImageView) || dec == null) return;
-            android.widget.ImageView iv = (android.widget.ImageView) sv;
-            int w = dec.getWidth();
-            if (w <= 0) return;
-            ViewGroup.LayoutParams lp = iv.getLayoutParams();
-            if (lp != null && lp.width != w) {
-                lp.width = w;
-                iv.setLayoutParams(lp);
+    
+
+    /** 把原始播放页整页熄灭，只让第二盏灯（我们自己叠的 ImageView）亮。 */
+    
+
+    
+
+    
+
+    /** 动态封面活跃时，只把封面容器按快照同样的 -dx 平移，不挪整页。
+     *  这样左边歌词/控件不会跟着走，避免整页抖动。 */
+    
+
+    /** 在快照上按封面当前位置挖透明洞；洞内看到的是下面已经平移对齐的实时 TextureView。 */
+    
+
+    /** 关闭 / 撤快照前把洞补回静态像素，避免快照恢复整屏时露出一块透明区。 */
+    
+
+    /** 队列里快照洞只应该透出封面；把实时页其它文字/按钮临时 INVISIBLE，
+     *  否则 AM 队列布局和快照位置不完全一致时，洞边会露出第二套标题/按钮。 */
+    private static void ipqHideTreeUi(View v, java.util.HashMap<View, Integer> map) {
+        if (v == null) return;
+        if (v instanceof android.widget.TextView
+                || v instanceof android.widget.ImageButton
+                || v instanceof android.widget.Button
+                || v instanceof android.widget.SeekBar
+                || v instanceof android.widget.ProgressBar
+                || (v.isClickable() && !(v instanceof ViewGroup))) {
+            if (v.getVisibility() == View.VISIBLE) {
+                map.put(v, View.VISIBLE);
+                v.setVisibility(View.INVISIBLE);
             }
-            iv.setImageMatrix(new android.graphics.Matrix());
-            iv.setX(0f);
-            AmLog.i(TAG, "ipq: snapshot expanded to full w=" + w);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq expand snapshot FAILED", t);
-        }
-    }
-
-    private static void ipqHideCurtain() {
-        View c = sIpqCurtainRef == null ? null : sIpqCurtainRef.get();
-        if (c != null && c.getParent() instanceof ViewGroup) {
-            ((ViewGroup) c.getParent()).removeView(c);
-        }
-        sIpqCurtainRef = null;
-    }
-
-    /** 开队列前先给左栏拍一张快照（PixelCopy），拍到再触发 AM 的 pane 切换。 */
-    private static void ipqFreezeThenOpen(final Activity a, final int token) {
-        try {
-            final View dec = a.getWindow().getDecorView();
-            final int w = dec.getWidth();
-            final int h = dec.getHeight();
-            int lw0 = sIpqLeft > 200 ? sIpqLeft : w;
-            if (lw0 > w) lw0 = w;
-            final int lw = lw0;
-            if (w <= 0 || h <= 0) { ipqOpenNow(a, token); return; }
-            final int cw = w;
-            final int dx = sIpqSnapDx <= 0 ? 0 : Math.min(sIpqSnapDx, Math.max(0, w - 200));
-            final int sw = Math.max(1, w - dx);
-            // 抓整屏再在 ImageView 里用矩阵裁出左半：这样关闭队列时可以把同一张快照
-            // 还原成整屏页面盖住面板滑出的空隙，右边不会再露出实时页形成竖缝。
-            final android.graphics.Bitmap bmp =
-                    android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
-            android.os.Handler hd = new android.os.Handler(android.os.Looper.getMainLooper());
-            android.view.PixelCopy.request(a.getWindow(), new android.graphics.Rect(0, 0, cw, h), bmp,
-                    new android.view.PixelCopy.OnPixelCopyFinishedListener() {
-                        public void onPixelCopyFinished(int r) {
-                            try {
-                                // 用户开队列后立刻点 X 时，PixelCopy 回调可能晚于 closeIpq；
-                                // 这一帧已经不属于当前会话，直接丢掉，不能把面板/幕布又搭起来。
-                                if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) {
-                                    bmp.recycle();
-                                    AmLog.i(TAG, "ipq: stale snapshot dropped token=" + token
-                                            + " cur=" + sIpqOpenToken);
-                                    return;
-                                }
-                                if (r == android.view.PixelCopy.SUCCESS) {
-                                    android.widget.ImageView iv = new android.widget.ImageView(dec.getContext());
-                                    iv.setScaleType(android.widget.ImageView.ScaleType.MATRIX);
-                                    iv.setImageBitmap(bmp);
-                                    android.graphics.Matrix mx = new android.graphics.Matrix();
-                                    mx.setTranslate(-dx, 0f);
-                                    iv.setImageMatrix(mx);
-                                    ((ViewGroup) dec).addView(iv,
-                                            new android.widget.FrameLayout.LayoutParams(sw,
-                                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-                                    sIpqShotRef = new java.lang.ref.WeakReference<View>(iv);
-                                    AmLog.i(TAG, "ipq: snapshot full=" + w + "x" + h
-                                            + " crop=" + sw + " dx=" + dx);
-                                } else {
-                                    bmp.recycle();
-                                    AmLog.i(TAG, "ipq: snapshot failed r=" + r);
-                                    ipqLeftScrimFallback(dec, lw);
-                                }
-                            } catch (Throwable t) {
-                                AmLog.e(TAG, "ipq snapshot apply FAILED", t);
-                            }
-                            ipqOpenNow(a, token);
-                        }
-                    }, hd);
-            AmLog.i(TAG, "ipq: snapshot requested " + cw + "x" + h);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq snapshot FAILED", t);
-            ipqOpenNow(a, token);
-        }
-    }
-
-    private static void ipqLeftScrimFallback(View dec, int lw) {
-        try {
-            View scrim = new View(dec.getContext());
-            scrim.setBackgroundColor(0xFF0E0E12);
-            ((ViewGroup) dec).addView(scrim, new android.widget.FrameLayout.LayoutParams(lw,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            sIpqScrimRef = new java.lang.ref.WeakReference<View>(scrim);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq scrim FAILED", t);
-        }
-    }
-
-    private static void ipqOpenNow(final Activity a, int token) {
-        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) {
-            AmLog.i(TAG, "ipq: stale open dropped token=" + token + " cur=" + sIpqOpenToken);
             return;
         }
-        if (sIpqPaneAsked) return;
-        sIpqPaneAsked = true;
-        // 快照已经铺满全屏，现在把我们的侧栏叠上去（同帧完成，不会露底）
-        View dec = a.getWindow().getDecorView();
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                ipqHideTreeUi(g.getChildAt(i), map);
+            }
+        }
+    }
+
+    private static void ipqHideOutsidePath(ViewGroup g, java.util.List<View> path,
+                                           java.util.HashMap<View, Integer> map) {
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View c = g.getChildAt(i);
+            if (path.contains(c)) {
+                if (c == path.get(path.size() - 1)) continue;
+                if (c instanceof ViewGroup) ipqHideOutsidePath((ViewGroup) c, path, map);
+            } else {
+                ipqHideTreeUi(c, map);
+            }
+        }
+    }
+
+    private static void ipqIsolateLiveArt(View dec) {
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            View art = findByIdName(dec, "artwork_container");
+            if (host == null || art == null) return;
+            if (sIpqIsoVis == null) sIpqIsoVis = new java.util.HashMap<View, Integer>();
+            java.util.List<View> path = new java.util.ArrayList<View>();
+            View v = art;
+            while (v != null) {
+                path.add(v);
+                if (v == host) break;
+                android.view.ViewParent p = v.getParent();
+                v = p instanceof View ? (View) p : null;
+            }
+            if (v != host) return;
+            if (!(host instanceof ViewGroup)) return;
+            java.util.Collections.reverse(path);
+            ipqHideOutsidePath((ViewGroup) host, path, sIpqIsoVis);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq isolate live art FAILED", t);
+        }
+    }
+
+    private static void ipqRestoreLiveArt() {
+        if (sIpqIsoVis == null) return;
+        try {
+            for (java.util.Map.Entry<View, Integer> e : sIpqIsoVis.entrySet()) {
+                View v = e.getKey();
+                if (v != null && v.getVisibility() != e.getValue()) {
+                    v.setVisibility(e.getValue());
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq restore live art FAILED", t);
+        }
+        sIpqIsoVis.clear();
+        sIpqIsoVis = null;
+    }
+
+    private static void ipqResetArtworkShift(View dec) {
+        if (!sIpqArtShifted) return;
+        try {
+            View art = findByIdName(dec, "artwork_container");
+            if (art != null) {
+                art.animate().cancel();
+                if (art.getTranslationX() != 0f) art.setTranslationX(0f);
+                if (art.getTranslationY() != 0f) art.setTranslationY(0f);
+                art.invalidate();
+                AmLog.i(TAG, "ipq: artwork shift reset");
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq reset artwork shift FAILED", t);
+        } finally {
+            sIpqArtShifted = false;
+        }
+    }
+
+    /** 关闭时先藏掉实时左栏，快照补洞后再恢复整屏。 */
+    
+
+    /** 释放洞补丁。快照已经被撤掉时只清状态。 */
+    
+
+
+    
+
+    /** 开队列前先给左栏拍一张快照（PixelCopy），拍到再触发 AM 的 pane 切换。 */
+    
+
+    
+
+    /** 只驱动我们自己的队列面板：不 selectPane、不拍快照、不动 AM 左栏。 */
+    private static void ipqOpenFast(final Activity a, final int token) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        View dec = a == null ? null : a.getWindow().getDecorView();
         if (dec == null) { sIpqOn = false; return; }
-        // 快照盖着的这段时间里，底下的 AM 左栏可能正好在转场（封面会短暂跑到队列面板下面）。
-        // 先把真实左栏藏起来，等 SONG 回到左半边、位置确认后再显出来。
-        ipqHideLiveLeft(dec);
-        // 收起歌词的快照没有预先铺幕布，这里在快照之上补铺，再叠面板。
-        ipqShowCurtain(dec, sIpqLeft);
+        hideFloatButtons(dec);
         if (!ipqEnsurePanel(a)) {
-            ipqShowLiveLeft(dec);
-            ipqHideCurtain();
             sIpqOn = false;
             return;
         }
+        sIpqPaneAsked = true;
         if (sIpqPrewarmUsed) {
-            AmLog.i(TAG, "ipq: open via prewarm (skip selectPane QUEUE)");
             dec.post(new Runnable() {
                 public void run() { ipqAttach(a, token); }
             });
+        } else {
+            ipqAwaitPrewarm(a, token, dec, 0);
+        }
+        AmLog.i(TAG, "ipq: fast panel attached, AM pane untouched");
+    }
+
+    /** 预热列表还没出来：面板已经开着，AM 左栏保持活着，轮询到列表再挂。 */
+    private static void ipqAwaitPrewarm(final Activity a, final int token,
+                                        final View dec, final int tries) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        View rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+        if (sPrewarmReady && rv != null) {
+            sIpqPrewarmUsed = true;
+            sIpqPrewarmWait = false;
+            AmLog.i(TAG, "ipq: prewarm ready, attach after " + tries + " ticks");
+            ipqAttach(a, token);
             return;
         }
-        boolean ok = amppSelectPane("QUEUE");
-        AmLog.i(TAG, "ipq: open selectPane QUEUE ok=" + ok);
-        if (!ok) ipqRetryQueueSelect(dec, token, 160L, false);
+        if (sPrewarmFailed || tries >= 45) {
+            // 预热彻底失败：面板留着显示错误，不要“点了没反应”直接消失。
+            AmLog.i(TAG, "ipq: prewarm failed while waiting tries=" + tries
+                    + " failed=" + sPrewarmFailed);
+            android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
+            if (col != null) {
+                View ph = col.findViewWithTag("ipq_loading");
+                if (ph instanceof TextView) {
+                    ((TextView) ph).setText("队列加载失败，请关闭后重试");
+                }
+            }
+            return;
+        }
         dec.postDelayed(new Runnable() {
-            public void run() { ipqAttach(a, token); }
-        }, 260);
+            public void run() { ipqAwaitPrewarm(a, token, dec, tries + 1); }
+        }, 100L);
     }
+
+    
 
     /** 开队列时如果 AM 的 SONG 转场还没收尾，先不硬切 QUEUE（否则两套转场叠在一起，
      *  左栏会留下双封面/队列页鬼影）。面板和快照已经遮住，等转场空闲再补切。 */
-    private static void ipqRetryQueueSelect(final View dec, final int token,
-                                            final long delay, final boolean force) {
-        if (dec == null) return;
-        // 列表已经搬进我们的侧栏后，AM 的 pane 必须留在 SONG，左边才是播放页。
-        // 否则延后的 QUEUE 重试会在用户点封面/转场复位 j/k 时突然成功，左栏瞬间
-        // 变成队列页的「历史记录 + 小封面」。
-        if (sIpqSongAsked) {
-            AmLog.i(TAG, "ipq: queue retry skipped (already back to SONG)");
-            return;
-        }
-        dec.postDelayed(new Runnable() {
-            public void run() {
-                if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
-                if (sIpqSongAsked) {
-                    AmLog.i(TAG, "ipq: queue retry dropped (already back to SONG)");
-                    return;
-                }
-                if ("QUEUE".equals(amppCurrentPaneName())) return;
-                boolean ok = amppSelectPane("QUEUE", Boolean.FALSE, force);
-                AmLog.i(TAG, "ipq: queue select retry d=" + delay + " force=" + force + " ok=" + ok);
-                if (!ok && !force) {
-                    ipqRetryQueueSelect(dec, token, delay >= 700L ? 700L : delay * 2, delay >= 500L);
-                }
-            }
-        }, delay);
-    }
+    
 
     private static int sIpqSongTries;
     private static java.lang.ref.WeakReference<View> sIpqQRootRef;
@@ -4510,39 +4566,14 @@ public class LandscapeCore {
 
     /** AM 切回 SONG 后，左侧队列 sheet 有可能还压在播放页上面 —— 直接把它按掉。 */
     /** SONG 转场结束后统一收尾：藏队列页 + 找回大封面。 */
-    private static void ipqFinishRestore(final View dec) {
-        if (!sIpqOn || sIpqFinishScheduled) return;
-        sIpqFinishScheduled = true;
-        ipqDumpTree(dec);
-        ipqHideQueueRoot(dec);
-        boolean applied = amppSelectPane("SONG", Boolean.TRUE);
-        if (!applied) applied = amppApplyLyricsPresentation();
-        AmLog.i(TAG, "ipq: pane presentation restored=" + applied);
-        // 队列还开着时不要把真实左栏放出来：AM 的 SONG 左栏是整屏宽度的布局，
-        // 快照是为了对齐左半栏做过左裁的。一揭真实左栏，封面会从半栏位置突然跳到
-        // 整屏居中（被面板裁掉），同时露出第二份封面——就是「播放页自己移动」。
-        // 整个队列会话都保持快照；关闭时由 ipqRevealAfterSong 统一揭真实左栏。
-        ipqForceArtwork(dec);
-        AmLog.i(TAG, "ipq: queue open -> keep snapshot frozen");
-    }
+    
 
     /** 快照期间把真实左栏藏掉，避免 AM 的 SONG 转场在快照底下露出第二份封面。 */
-    private static void ipqHideLiveLeft(View dec) {
-        try {
-            View host = findByIdName(dec, "player_fragments_host");
-            if (host == null) return;
-            sIpqHostRef = new java.lang.ref.WeakReference<View>(host);
-            sIpqHostA = host.getAlpha();
-            if (sIpqHostA <= 0.01f) sIpqHostA = 1f;
-            host.setAlpha(0f);
-            host.invalidate();
-            AmLog.i(TAG, "ipq: live left hidden a=" + sIpqHostA);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq hide live left FAILED", t);
-        }
-    }
+    
 
     private static void ipqShowLiveLeft(View dec) {
+        ipqResetArtworkShift(dec);
+        ipqRestoreLiveArt();
         try {
             View host = sIpqHostRef == null ? null : sIpqHostRef.get();
             if (host == null) host = findByIdName(dec, "player_fragments_host");
@@ -4551,7 +4582,7 @@ public class LandscapeCore {
                 AmLog.i(TAG, "ipq: live left visibility " + host.getVisibility() + " -> VISIBLE");
                 host.setVisibility(View.VISIBLE);
             }
-            if (host.getTranslationX() != 0f) {
+            if (host.getTranslationX() != 0f && !ipqReturnAnimating()) {
                 host.animate().cancel();
                 host.setTranslationX(0f);
             }
@@ -4571,9 +4602,108 @@ public class LandscapeCore {
         sIpqHostA = 1f;
     }
 
+    private static java.lang.ref.WeakReference<View> sIpqPcRef;
+    private static int sIpqPcW0 = -1;
+    private static java.lang.ref.WeakReference<View> sIpqHostWRef;
+    private static int sIpqHostW0 = -1;
+    private static boolean sIpqPcSqueezed;
+
+    /** 队列面板是覆盖在整屏上的：不把左栏压到面板左边，封面、进度条、右侧按钮都会被面板切掉。
+     *  这里只改 player_container 的宽度，让 AM 自己的 ConstraintLayout 把内容重新居中到左半屏；
+     *  不 translate 整页，关闭时宽度还原。 */
+    private static void squeezePlayerForQueue(View dec, int left) {
+        try {
+            // 注意：bottom_navigation.xml 里也有一个 player_container，findByIdName 先撞到的
+            // 往往是底部 mini player 容器，改它宽度对播放页没有任何影响。
+            // 这里必须取 music_player 的根 ConstraintLayout：artwork_container 的直接父 View。
+            // artwork_container 在 cover_expression_holder / profile_preference 里也有同名 id，
+            // 直接按 id 找还是会找错。fullplayerSongImage 只在 music_player.xml 出现一次，
+            // 从它往上走到 id=player_container 的 ConstraintLayout，才是播放页真正的根。
+            View card = findByIdName(dec, "fullplayerSongImage");
+            View pc = null;
+            if (card != null) {
+                View p = card;
+                for (int i = 0; i < 4; i++) {
+                    if (!(p.getParent() instanceof View)) break;
+                    p = (View) p.getParent();
+                    if ("player_container".equals(idName(p))) { pc = p; break; }
+                }
+            }
+            if (pc == null) pc = findByIdName(dec, "player_container");
+            if (pc == null || left <= 0) return;
+            View host = findByIdName(dec, "player_fragments_host");
+            if (!sIpqPcSqueezed) {
+                sIpqPcRef = new java.lang.ref.WeakReference<View>(pc);
+                sIpqPcW0 = pc.getLayoutParams() == null
+                        ? pc.getWidth() : pc.getLayoutParams().width;
+                if (host != null) {
+                    sIpqHostWRef = new java.lang.ref.WeakReference<View>(host);
+                    sIpqHostW0 = host.getLayoutParams() == null
+                            ? host.getWidth() : host.getLayoutParams().width;
+                }
+                sIpqPcSqueezed = true;
+            }
+            // FragmentContainerView 可能把子 view 强制按自己的宽度测量，只改 player_container
+            // 不一定生效；连 host 一起收窄，让 AM 自己重新走一遍 measure/layout。
+            View host2 = sIpqHostWRef == null ? host : sIpqHostWRef.get();
+            if (host2 != null) {
+                android.view.ViewGroup.LayoutParams hlp = host2.getLayoutParams();
+                if (hlp != null && hlp.width != left) {
+                    hlp.width = left;
+                    host2.setLayoutParams(hlp);
+                    host2.requestLayout();
+                }
+            }
+            android.view.ViewGroup.LayoutParams lp = pc.getLayoutParams();
+            if (lp != null && lp.width != left) {
+                lp.width = left;
+                pc.setLayoutParams(lp);
+                pc.requestLayout();
+                AmLog.i(TAG, "ipq: left pane squeezed to " + left + " (was " + sIpqPcW0 + ")");
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq squeeze left FAILED", t);
+        }
+    }
+
+    private static void restorePlayerWidth(View dec) {
+        if (!sIpqPcSqueezed) return;
+        try {
+            View host = sIpqHostWRef == null ? null : sIpqHostWRef.get();
+            if (host != null && sIpqHostW0 != -1) {
+                android.view.ViewGroup.LayoutParams hlp = host.getLayoutParams();
+                if (hlp != null) {
+                    hlp.width = sIpqHostW0;
+                    host.setLayoutParams(hlp);
+                    host.requestLayout();
+                }
+            }
+            View pc = sIpqPcRef == null ? null : sIpqPcRef.get();
+            if (pc == null) pc = findByIdName(dec, "player_container");
+            if (pc != null) {
+                android.view.ViewGroup.LayoutParams lp = pc.getLayoutParams();
+                if (lp != null) {
+                    lp.width = sIpqPcW0;
+                    pc.setLayoutParams(lp);
+                    pc.requestLayout();
+                    AmLog.i(TAG, "ipq: left pane width restored to " + sIpqPcW0);
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq restore left width FAILED", t);
+        } finally {
+            sIpqPcSqueezed = false;
+            sIpqPcRef = null;
+            sIpqPcW0 = -1;
+            sIpqHostWRef = null;
+            sIpqHostW0 = -1;
+        }
+    }
+
     /** AM++ 的 paneMotion 有时把整个左栏平移走，cover 仍 isShown 但已经压到队列面板下面。
      *  这里只归零左栏根的位移，不碰封面内部的居中偏移。 */
     private static void restoreLeftPaneGeometry(View dec) {
+        restorePlayerWidth(dec);
         try {
             View host = findByIdName(dec, "player_fragments_host");
             if (host != null) {
@@ -4581,7 +4711,7 @@ public class LandscapeCore {
                     AmLog.i(TAG, "ipq: left host visibility " + host.getVisibility() + " -> VISIBLE");
                     host.setVisibility(View.VISIBLE);
                 }
-                if (host.getTranslationX() != 0f) {
+                if (host.getTranslationX() != 0f && !ipqReturnAnimating()) {
                     host.animate().cancel();
                     host.setTranslationX(0f);
                     AmLog.i(TAG, "ipq: left host translationX -> 0");
@@ -4595,6 +4725,69 @@ public class LandscapeCore {
             AmLog.e(TAG, "restoreLeftPaneGeometry FAILED", t);
         }
     }
+
+    /** AM 的动态封面走 video_surface：动态图开始播放时 AM 会把 artwork_image
+     *  设为 GONE（PlayerSongViewFragment 里 setVisibility(8)）。此时不能再把静态封面
+     *  撬出来，否则会把 TextureView 上的动态封面整块盖住。 */
+    /** 只有“真的没有可画位图”的封面才需要补静态图。自定义/动态 Drawable 的
+     *  Bitmap 字段本来就是空的，不能把它当成坏图。 */
+    private static boolean ipqBitmapUnavailable(android.graphics.drawable.Drawable d,
+                                                android.graphics.Bitmap b) {
+        if (d == null) return true;
+        if (b != null && b.isRecycled()) return true;
+        return d instanceof android.graphics.drawable.BitmapDrawable && b == null;
+    }
+
+    private static boolean ipqMotionArtworkActive(View dec) {
+        try {
+            View vs = findByIdName(dec, "video_surface");
+            if (!(vs instanceof android.view.TextureView)) return false;
+            android.view.TextureView tv = (android.view.TextureView) vs;
+            if (!tv.isAvailable() || !tv.isShown()
+                    || tv.getWidth() <= 0 || tv.getHeight() <= 0) return false;
+            View ai = findByIdName(dec, "artwork_image");
+            // 动态图播放时 artwork_image 被 AM 主动隐藏/移出；静态图则保持 VISIBLE。
+            return ai == null || ai.getVisibility() != View.VISIBLE;
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /** 同一首歌一旦确认过动态封面，关闭队列的过渡帧里即使 video_surface
+     *  短暂 isShown=false，也不能马上把静态 artwork_image 盖回去 ——
+     *  AM 只会在动态开始时隐藏一次静态层，盖回去后不会自己再隐藏。 */
+    private static String sArtMotionKey;
+
+    /** 比 ipqMotionArtworkActive 宽松：不要求 video_surface 当前 isShown。
+     *  关闭队列时 AM 可能把左栏临时设成不可见，但 TextureView 还在、这是动态封面，
+     *  不能因为这一帧就判定成静态。 */
+    private static boolean ipqMotionSurfaceAlive(View dec) {
+        try {
+            View vs = findByIdName(dec, "video_surface");
+            if (!(vs instanceof android.view.TextureView)) return false;
+            android.view.TextureView tv = (android.view.TextureView) vs;
+            if (!tv.isAvailable() || tv.getWidth() <= 0 || tv.getHeight() <= 0) return false;
+            View ai = findByIdName(dec, "artwork_image");
+            return ai == null || ai.getVisibility() != View.VISIBLE;
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    private static boolean ipqMotionDriveActive(View dec) {
+        boolean active = ipqMotionArtworkActive(dec) || ipqMotionSurfaceAlive(dec);
+        if (active) {
+            String k = ipqSongKey(dec);
+            if (k != null && k.length() > 0) sArtMotionKey = k;
+            return true;
+        }
+        if (sArtMotionKey != null) {
+            String k = ipqSongKey(dec);
+            return k != null && k.equals(sArtMotionKey);
+        }
+        return false;
+    }
+
 
     /** AM 回 SONG 后大封面有时 alpha 被压成 0，这里把它和祖先一起撬回可见。 */
     private static void ipqForceArtwork(View dec) {
@@ -4638,15 +4831,17 @@ public class LandscapeCore {
             img.invalidate();
         }
         View iv = findByIdName(dec, "artwork_image");
-        if (iv instanceof android.widget.ImageView) {
+        if (ipqMotionDriveActive(dec)) {
+            AmLog.i(TAG, "ipq: motion artwork active, keep artwork_image state");
+        } else if (iv instanceof android.widget.ImageView) {
             android.widget.ImageView im = (android.widget.ImageView) iv;
             android.graphics.drawable.Drawable d = im.getDrawable();
             android.graphics.Bitmap b = ipqBitmapOf(d);
-            boolean need = false;
+            boolean need = ipqBitmapUnavailable(d, b);
             String state;
-            if (d == null) { need = true; state = "null"; }
-            else if (b == null) { need = true; state = d.getClass().getSimpleName() + " bmp=null"; }
-            else if (b.isRecycled()) { need = true; state = "recycled"; }
+            if (d == null) state = "null";
+            else if (b == null) state = d.getClass().getSimpleName() + " bmp=null";
+            else if (b.isRecycled()) state = "recycled";
             else state = "ok " + b.getWidth() + "x" + b.getHeight();
             AmLog.i(TAG, "ipq: cover img talpha=" + im.getTransitionAlpha()
                     + " alpha=" + im.getAlpha() + " w=" + im.getWidth()
@@ -4690,6 +4885,13 @@ public class LandscapeCore {
         View dec = a.getWindow().getDecorView();
         if (dec == null) return;
         try {
+            if (ipqMotionDriveActive(dec)) {
+                if (!"motion".equals(sArtPatrolLast)) {
+                    sArtPatrolLast = "motion";
+                    AmLog.i(TAG, "patrol: art skipped (motion artwork active)");
+                }
+                return;
+            }
             View img = findByIdName(dec, "artwork_image");
             if (img == null || !(img instanceof android.widget.ImageView)) return;
             android.widget.ImageView iv = (android.widget.ImageView) img;
@@ -4698,7 +4900,7 @@ public class LandscapeCore {
             boolean dtNull = (d == null);
             boolean bNull = (b == null);
             boolean bDead = (b != null && b.isRecycled());
-            boolean bad = dtNull || bNull || bDead
+            boolean bad = ipqBitmapUnavailable(d, b)
                     || iv.getVisibility() != View.VISIBLE
                     || iv.getAlpha() < 1f
                     || iv.getTransitionAlpha() < 1f;
@@ -4725,7 +4927,7 @@ public class LandscapeCore {
             try { iv.setTransitionAlpha(1f); } catch (Throwable ignore) {}
             forceTransitionChain(iv, dec);
             forceSheetOpaque(dec);
-            if (dtNull || bNull || bDead) {
+            if (ipqBitmapUnavailable(d, b)) {
                 android.graphics.Bitmap fix = null;
                 if (sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) fix = sIpqCoverBmp;
                 if (fix == null) fix = ipqMediaSessionArt(a);
@@ -4892,128 +5094,17 @@ public class LandscapeCore {
     }
 
     /** 确认左栏真的回到了播放页（大封面在），没回就再调一次 selectPane(SONG)。 */
-    private static void ensureSongPane(final View dec, final int tries) {
-        if (!sIpqOn) return;
-        View img = findByIdName(dec, "fullplayerSongImage");
-        int w = img == null ? 0 : img.getWidth();
-        boolean fitsLeft = true;
-        int[] loc = new int[]{0, 0};
-        if (img != null && sIpqLeft > 0) {
-            loc = inWin(img);
-            fitsLeft = loc[0] >= -20 && loc[0] + w <= sIpqLeft + 20;
-        }
-        long elapsed = android.os.SystemClock.uptimeMillis() - sIpqOpenAt;
-        // 必须等到封面真的回到左半边再撤快照。转场中的封面会短暂跑成很小的/压在队列下面的
-        // 中间态，这时候露出来就是用户看到的「慢半拍、封面又闪一下」。
-        if (w > 300 && img != null && img.isShown() && fitsLeft) {
-            AmLog.i(TAG, "ipq: song pane confirmed w=" + w + " @" + loc[0] + " try=" + tries);
-            if (!sIpqFinishArmed) {
-                sIpqFinishArmed = true;
-                dec.postDelayed(new Runnable() {
-                    public void run() { ipqFinishRestore(dec); }
-                }, 360);
-            }
-            return;
-        }
-        if (elapsed >= 2600L || tries >= 12) {
-            // 以前这里兜底揭真实左栏，但队列还开着，整屏宽的 SONG 左栏一露出来
-            // 就会跳到整屏居中、被面板裁掉，看起来就是播放页自己动了。
-            // 现在快照一直盖到关队列，兜底只把队列页藏掉，不再揭左栏。
-            AmLog.i(TAG, "ipq: song pane slow w=" + w + " @" + loc[0]
-                    + " elapsed=" + elapsed + " tries=" + tries + " -> keep snapshot");
-            ipqFinishRestore(dec);
-            return;
-        }
-        boolean ok = amppSelectPane("SONG", Boolean.TRUE);
-        AmLog.i(TAG, "ipq: song pane retry " + (tries + 1) + " ok=" + ok
-                + " w=" + w + " @" + loc[0] + " elapsed=" + elapsed);
-        dec.postDelayed(new Runnable() {
-            public void run() { ensureSongPane(dec, tries + 1); }
-        }, 260);
-    }
+    
 
-    private static void ipqUnfreeze(long delayMs) {
-        final View sv = sIpqShotRef == null ? null : sIpqShotRef.get();
-        if (sv == null) { ipqUnfreezeScrim(delayMs); return; }
-        sv.postDelayed(new Runnable() {
-            public void run() {
-                sv.animate().alpha(0f).setDuration(220).withEndAction(new Runnable() {
-                    public void run() {
-                        if (sv.getParent() instanceof ViewGroup) {
-                            ((ViewGroup) sv.getParent()).removeView(sv);
-                        }
-                        sIpqShotRef = null;
-                        AmLog.i(TAG, "ipq: snapshot removed");
-                    }
-                }).start();
-            }
-        }, delayMs);
-    }
+    
 
-    private static void ipqUnfreezeScrim(long delayMs) {
-        final View sv = sIpqScrimRef == null ? null : sIpqScrimRef.get();
-        if (sv == null) return;
-        sv.postDelayed(new Runnable() {
-            public void run() {
-                sv.animate().alpha(0f).setDuration(220).withEndAction(new Runnable() {
-                    public void run() {
-                        if (sv.getParent() instanceof ViewGroup) {
-                            ((ViewGroup) sv.getParent()).removeView(sv);
-                        }
-                        sIpqScrimRef = null;
-                        AmLog.i(TAG, "ipq: scrim removed");
-                    }
-                }).start();
-            }
-        }, delayMs);
-    }
+    
 
-    private static void ipqDropFreeze() {
-        ipqHideCurtain();
-        View sv = sIpqScrimRef == null ? null : sIpqScrimRef.get();
-        if (sv != null && sv.getParent() instanceof ViewGroup) {
-            ((ViewGroup) sv.getParent()).removeView(sv);
-        }
-        sIpqScrimRef = null;
-        View shot = sIpqShotRef == null ? null : sIpqShotRef.get();
-        if (shot != null && shot.getParent() instanceof ViewGroup) {
-            ((ViewGroup) shot.getParent()).removeView(shot);
-        }
-        sIpqShotRef = null;
-        View iv = sIpqFreezeRef == null ? null : sIpqFreezeRef.get();
-        if (iv != null && iv.getParent() instanceof ViewGroup) {
-            ((ViewGroup) iv.getParent()).removeView(iv);
-        }
-        sIpqFreezeRef = null;
-        if (sIpqFreezeBmp != null) {
-            sIpqFreezeBmp.recycle();
-            sIpqFreezeBmp = null;
-        }
-    }
+    
 
     /** 快照相对当前屏幕要左移多少：让封面中心落到队列态左半边的中心。
      *  用户收起歌词时封面在整屏居中，这个位移会很大；展开歌词时只有几十像素。 */
-    private static int ipqComputeSnapDx(View dec) {
-        try {
-            if (dec == null || sIpqLeft <= 0) return 0;
-            // 歌词展开时左栏本来就在队列左侧，不要为了几十像素再裁一刀。
-            if (sLyricsBeforeQueue != Boolean.FALSE) return 0;
-            View img = findByIdName(dec, "fullplayerSongImage");
-            if (img == null || img.getWidth() <= 300) return 0;
-            int[] loc = inWin(img);
-            int center = loc[0] + img.getWidth() / 2;
-            // 左栏内容有约 16dp 内边距，封面中心不是严格的 sIpqLeft/2。
-            int pad = (int) (16f * dec.getResources().getDisplayMetrics().density);
-            int target = sIpqLeft / 2 + pad;
-            int dx = center - target;
-            if (dx <= 0) return 0;
-            if (dx > dec.getWidth() / 2) dx = dec.getWidth() / 2;
-            return dx;
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq snap dx FAILED", t);
-            return 0;
-        }
-    }
+    
 
     private static void startIpq(final Activity a) {
         if (a == null || sIpqOn || sIpqClosing) return;
@@ -5024,6 +5115,8 @@ public class LandscapeCore {
                 return;
             }
         } catch (Throwable ignore) {}
+        ipqRestoreLiveArt();
+        ipqResetArtworkShift(a.getWindow().getDecorView());
         sIpqOn = true;
         sIpqOpenToken++;
         sIpqTries = 0;
@@ -5034,12 +5127,14 @@ public class LandscapeCore {
         sIpqFinishArmed = false;
         sIpqOpenAt = android.os.SystemClock.uptimeMillis();
         sIpqPrewarmRestored = false;
-        sLyricsBeforeQueue = amppLyricsExpanded();
-        AmLog.i(TAG, "ipq: lyrics before queue=" + sLyricsBeforeQueue);
         sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null && sPrewarmRvRef.get() != null;
-        if (!sIpqPrewarmUsed && sPrewarmRootRef != null) {
-            AmLog.i(TAG, "ipq: drop prewarm (not ready)");
-            dropPrewarmFragment();
+        sIpqPrewarmWait = false;
+        if (!sIpqPrewarmUsed && !sPrewarmFailed) {
+            // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
+            // AM 左栏保持 SONG 活着，等预热列表长出来再挂进去。
+            sIpqPrewarmWait = true;
+            if (sPrewarmRootRef == null) prewarmQueue(a);
+            AmLog.i(TAG, "ipq: prewarm pending, will wait");
         }
         if (sIpqPrewarmUsed) AmLog.i(TAG, "ipq: using prewarm queue");
         if (sWide) widenQueueHost2(a, false);
@@ -5048,11 +5143,13 @@ public class LandscapeCore {
         View dec = a.getWindow().getDecorView();
         View lyrV = findByIdName(dec, "lyrics_main_content");
         View hostV = findByIdName(dec, "player_fragments_host");
-        if (sLyricsBeforeQueue == null) {
-            // 活动 session 取不到时按画面兜底：歌词列不可见就是用户收起了歌词。
-            sLyricsBeforeQueue = Boolean.valueOf(lyrV != null && lyrV.isShown() && lyrV.getWidth() > 200);
-            AmLog.i(TAG, "ipq: lyrics before queue inferred=" + sLyricsBeforeQueue);
-        }
+        // 反射字段和画面可能不同步：1.1.17 就出现过字段 true、界面仍整屏，
+        // 结果开队列时跳过展开、关闭后才慢慢展开。这里以封面实际位置为准。
+        Boolean fieldLyrics = amppLyricsExpanded();
+        boolean geoLyrics = ipqLyricsExpandedByGeometry(dec);
+        sLyricsBeforeQueue = Boolean.valueOf(geoLyrics);
+        AmLog.i(TAG, "ipq: lyrics before queue=" + sLyricsBeforeQueue
+                + " field=" + fieldLyrics + " geo=" + geoLyrics);
         if (lyrV != null) {
             // lyrics_main_content 自身可能带内边距，直接用它的 pane 根量，面板才能把整列歌词盖住。
             View lyrPane = lyricsPaneRoot(lyrV);
@@ -5065,27 +5162,20 @@ public class LandscapeCore {
                     * dec.getResources().getDisplayMetrics().density);
         }
         if (sIpqLeft > dec.getWidth() * 0.8f) sIpqLeft = dec.getWidth() / 2;
-        sIpqSnapDx = ipqComputeSnapDx(dec);
-        forceSheetOpaque(dec);
-        AmLog.i(TAG, "ipq: left=" + sIpqLeft + " snapDx=" + sIpqSnapDx);
-        // 歌词展开时才在快照前铺幕布，保证快照里右栏已经是灰的。
-        // 歌词收起时没有歌词可露，幕布要等快照拍完再铺：否则裁切左移会把幕布一起挪到封面上面。
-        if (sIpqSnapDx <= 0) ipqShowCurtain(dec, sIpqLeft);
-        ipqCaptureCover(dec);
-        // 快照是整屏抓的，会把右下角「歌词/队列」两颗按钮一起拍进去。
-        // 队列打开后按钮会被隐藏并换到左栏右缘；关队列时快照淡出，快照里的旧按钮
-        // 和实时页的新按钮同屏，就成了"两组按钮"。拍之前先藏按钮，等一帧再拍。
-        hideFloatButtons(dec);
-        final int snapToken = sIpqOpenToken;
-        dec.postDelayed(new Runnable() {
-            public void run() {
-                if (snapToken != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
-                // 顺序很关键：先拍快照、再建面板。反过来的话面板会先露一帧，
-                // 随即被全屏快照盖住，等快照淡出时又"啪"地弹回来。
-                ipqFreezeThenOpen(a, snapToken);
-            }
-        }, 48L);
-    }
+        // 面板宽度固定为屏幕右侧 47%，不要随歌词展开/收起在 1299/1470 之间跳。
+        if (dec.getWidth() > 0) sIpqLeft = Math.round(dec.getWidth() * 0.47f);
+        // 预热队列已经可用：横屏下点队列按钮就只开我们自己的右栏，
+        // 完全不碰 AM 的 SONG/QUEUE pane，不拍快照、不冻屏、不藏左栏。
+        if (sIpqPrewarmUsed || sIpqPrewarmWait) {
+            AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=" + sIpqPrewarmUsed);
+            ipqOpenFast(a, sIpqOpenToken);
+            return;
+        }
+        // 预热不可用时不退回 AM QUEUE / 快照冻屏；宁可这次不开队列。
+        AmLog.i(TAG, "ipq: prewarm unavailable, skip open (no AM pane switch)");
+        sIpqOn = false;
+        sQueueOpen = false;
+}
 
     private static boolean sIpqSongAsked;
     private static boolean sIpqPrewarmRestored;
@@ -5104,7 +5194,6 @@ public class LandscapeCore {
                     ipqRemovePlaceholder(col);
                     AmLog.i(TAG, "ipq: placeholder removed (rows=" + n + ")");
                     if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
-                    else if (dec != null) ipqScheduleSong(dec);
                     return;
                 }
                 tries[0]++;
@@ -5112,7 +5201,6 @@ public class LandscapeCore {
                     ipqRemovePlaceholder(col);
                     AmLog.i(TAG, "ipq: placeholder removed (timeout)");
                     if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
-                    else if (dec != null) ipqScheduleSong(dec);
                     return;
                 }
                 col.postDelayed(this, 100);
@@ -5127,7 +5215,6 @@ public class LandscapeCore {
         restoreFloatButtons();
         ipqShowLiveLeft(dec);
         ipqForceArtwork(dec);
-        ipqUnfreeze(0);
         AmLog.i(TAG, "ipq: prewarm restore (left already SONG)");
     }
 
@@ -5138,35 +5225,7 @@ public class LandscapeCore {
     }
 
     /** 列表已在我们侧栏里，排队把 AM 切回 SONG（只排一次）。 */
-    private static void ipqScheduleSong(final View dec) {
-        if (sIpqSongAsked) return;
-        sIpqSongAsked = true;
-        dec.postDelayed(new Runnable() {
-            public void run() {
-                if (!sIpqOn) return;
-                boolean ok2 = amppSelectPane("SONG", Boolean.TRUE);
-                AmLog.i(TAG, "ipq: back to SONG (queue dual-pane) ok=" + ok2);
-                dec.postDelayed(new Runnable() {
-                    public void run() {
-                        if (sIpqOn) amppSelectPane("SONG", Boolean.TRUE);
-                    }
-                }, 760);
-                dec.postDelayed(new Runnable() {
-                    public void run() { ensureSongPane(dec, 0); }
-                }, 220);
-                // 转场收尾可能比 760ms 更晚，补几次封面修复
-                dec.postDelayed(new Runnable() {
-                    public void run() { if (sIpqOn) ipqForceArtwork(dec); }
-                }, 520);
-                dec.postDelayed(new Runnable() {
-                    public void run() { if (sIpqOn) ipqForceArtwork(dec); }
-                }, 1300);
-                dec.postDelayed(new Runnable() {
-                    public void run() { if (sIpqOn) ipqForceArtwork(dec); }
-                }, 2200);
-            }
-        }, 360);
-    }
+    
 
     /** 抓队列失败时把 fragment / host 结构打出来，定位是 AM 没造队列页还是我们找错位置。 */
     private static void logQueueDiag(Activity act, View dec) {
@@ -5295,6 +5354,24 @@ public class LandscapeCore {
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             }
+            // 从预热 fragment 里把 RecyclerView 摘出来后，AM 的 RecyclerView 可能还停在
+            // 旧的 2772 测量尺寸/空绑定状态；重新挂一次 adapter 强制重绑，避免面板一片空白。
+            try {
+                rv.setVisibility(View.VISIBLE);
+                Object ad = rv.getClass().getMethod("getAdapter").invoke(rv);
+                if (ad != null) {
+                    Class<?> adCls = Class.forName(
+                            "androidx.recyclerview.widget.RecyclerView$Adapter",
+                            false, rv.getClass().getClassLoader());
+                    Method sa = rv.getClass().getMethod("setAdapter", adCls);
+                    sa.invoke(rv, new Object[]{null});
+                    sa.invoke(rv, ad);
+                    rv.getClass().getMethod("scrollToPosition", Integer.TYPE)
+                            .invoke(rv, 0);
+                    int n = (Integer) ad.getClass().getMethod("getItemCount").invoke(ad);
+                    AmLog.i(TAG, "ipq: rv adapter rebound items=" + n);
+                }
+            } catch (Throwable ignore) {}
 
             hideFloatButtons(dec);
 
@@ -5305,6 +5382,44 @@ public class LandscapeCore {
             AmLog.e(TAG, "ipq attach FAILED", t);
             sIpqOn = false;
         }
+    }
+
+    /** 面板滑入时先把歌词文字透明掉，借 AM++ 的展开布局把左栏推左；
+     *  等面板完全盖住右栏再恢复透明度，这样滑入途中不会露出歌词。 */
+    private static void ipqForceLyricsHidden(final Activity a, final int token,
+                                             final long untilMs) {
+        if (a == null) return;
+        final View dec = a.getWindow().getDecorView();
+        if (dec == null) return;
+        View lyr = findByIdName(dec, "lyrics_main_content");
+        if (lyr != null) lyr.setAlpha(0f);
+        if (sIpqClosing) return;
+        if (android.os.SystemClock.uptimeMillis() >= untilMs
+                || !sIpqOn || sIpqOpenToken != token) {
+            if (lyr != null) lyr.setAlpha(1f);
+            return;
+        }
+        dec.postDelayed(new Runnable() {
+            public void run() { ipqForceLyricsHidden(a, token, untilMs); }
+        }, 40L);
+    }
+
+    private static void ipqRestoreLyricsAlpha() {
+        try {
+            Activity a = sActivity;
+            if (a == null) return;
+            View lyr = findByIdName(a.getWindow().getDecorView(), "lyrics_main_content");
+            if (lyr != null) lyr.setAlpha(1f);
+        } catch (Throwable ignore) {}
+    }
+
+    private static void ipqHideLyricsOnce() {
+        try {
+            Activity a = sActivity;
+            if (a == null) return;
+            View lyr = findByIdName(a.getWindow().getDecorView(), "lyrics_main_content");
+            if (lyr != null) lyr.setAlpha(0f);
+        } catch (Throwable ignore) {}
     }
 
     /** 立刻搭起我们自己的深色侧栏（header + 列表槽），点下去就有 UI，不等 AM。 */
@@ -5351,7 +5466,7 @@ public class LandscapeCore {
             android.graphics.drawable.GradientDrawable gd =
                     new android.graphics.drawable.GradientDrawable(
                             android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                            new int[]{0xF2505052, 0xF238383A});
+                            new int[]{0xFF505052, 0xFF38383A});
             float r = 24f * d;
             gd.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
             gd.setStroke((int) (1f * d), 0x1FFFFFFF);
@@ -5444,14 +5559,25 @@ public class LandscapeCore {
             sIpqOv = new java.lang.ref.WeakReference<android.widget.FrameLayout>(ov);
             sIpqCol = new java.lang.ref.WeakReference<android.widget.LinearLayout>(col);
 
-            // 背景先占住整个右栏（从第一帧就盖住歌词），只让内容从右侧滑进来。
-            // 以前整块面板从 +200px 滑入，滑动途中左边缘会露出一条歌词。
-            ov.setTranslationX(0f);
-            ov.setAlpha(1f);
+            // 照搬原生歌词展开的观感：面板停在最终位置，和左栏一起做约 280ms 的线性过渡。
+            // AM++ 展开歌词会直接把左栏切到半屏布局，所以先记下旧的封面位置，
+            // 等新布局画出来之前把播放页容器反向位移钉住，再从旧位置线性推回去。
+            ov.setAlpha(0f);
             ov.setClipChildren(true);
-            col.setTranslationX(200f);
+            col.setTranslationX(0f);
+            ov.setTranslationX(0f);
             ov.bringToFront();
-            col.animate().translationX(0f).setDuration(260).start();
+            if (!Boolean.TRUE.equals(sLyricsBeforeQueue)) {
+                ipqForceLyricsHidden(act, sIpqOpenToken,
+                        android.os.SystemClock.uptimeMillis() + 520L);
+                final int fromCenter = ipqCoverCenter(dec);
+                if (fromCenter > 0) sIpqFullCenter = fromCenter;
+                boolean ok = amppSetLyricsExpanded(true, true);
+                AmLog.i(TAG, "ipq: expand on open ok=" + ok + " from=" + fromCenter);
+            }
+            ov.animate().alpha(1f).setDuration(280L)
+                    .setInterpolator(new android.view.animation.LinearInterpolator())
+                    .start();
             AmLog.i(TAG, "ipq: panel shown at " + left + " col=" + colW + "x" + sh);
             return true;
         } catch (Throwable t) {
@@ -5461,6 +5587,206 @@ public class LandscapeCore {
     }
 
     private static boolean sIpqClosing;
+    private static int sIpqFullCenter = 0;
+    private static long sIpqReturnAnimUntil = 0L;
+
+    private static boolean ipqReturnAnimating() {
+        return SystemClock.uptimeMillis() < sIpqReturnAnimUntil;
+    }
+
+    private static int ipqCoverCenter(View dec) {
+        try {
+            View art = findByIdName(dec, "fullplayerSongImage");
+            if (art == null || art.getWidth() <= 0) return -1;
+            int[] loc = new int[2];
+            art.getLocationInWindow(loc);
+            return loc[0] + art.getWidth() / 2;
+        } catch (Throwable ignore) {}
+        return -1;
+    }
+
+    /** 只认 music_player 的整页根，不认某个单独被 AM 平移的封面容器。
+     *  否则封面动了、标题/进度条没动，打开队列时下面的组件会自己走一套。 */
+    private static View ipqFindPlayerMover(View dec) {
+        try {
+            View art = findByIdName(dec, "fullplayerSongImage");
+            View host = findByIdName(dec, "player_fragments_host");
+            View pageRoot = null;
+            View v = art;
+            for (int i = 0; v != null && i < 14; i++) {
+                if (v != art && "player_container".equals(idName(v))) {
+                    pageRoot = v;
+                    break;
+                }
+                ViewParent p = v.getParent();
+                if (!(p instanceof View)) break;
+                v = (View) p;
+            }
+            if (pageRoot != null && pageRoot.getWidth() > 0) {
+                AmLog.i(TAG, "ipq: mover=player_container tx=" + pageRoot.getTranslationX()
+                        + " w=" + pageRoot.getWidth());
+                return pageRoot;
+            }
+            // 兜底：player_fragments_host 里面积最大的可见子页。
+            View fallback = null;
+            int bestArea = -1;
+            if (host instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) host;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View c = g.getChildAt(i);
+                    if (c != null && c.getVisibility() == View.VISIBLE && c.getWidth() > 0) {
+                        int area = c.getWidth() * c.getHeight();
+                        if (area > bestArea) { bestArea = area; fallback = c; }
+                    }
+                }
+            }
+            if (fallback == null) fallback = art;
+            AmLog.i(TAG, "ipq: mover fallback=" + fallback.getClass().getSimpleName()
+                    + " id=" + idName(fallback) + " tx=" + fallback.getTranslationX());
+            return fallback;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: find mover FAILED", t);
+        }
+        return null;
+    }
+
+    /** AM++ 切歌词布局是瞬时的；在它真正画出来之前，把播放页容器按旧封面位置反向钉住，
+     *  再和面板一起做 280ms 线性位移，观感才和原生歌词展开/收起一致。 */
+    private static void ipqShiftPane(final View dec, final int token,
+                                     final int fromCenter, final boolean opening) {
+        if (dec == null || fromCenter <= 0) return;
+        final long until = android.os.SystemClock.uptimeMillis() + 340L;
+        sIpqReturnAnimUntil = until;
+        final android.view.ViewTreeObserver vto = dec.getViewTreeObserver();
+        if (vto == null || !vto.isAlive()) {
+            ipqShiftPaneNow(dec, fromCenter, opening);
+            return;
+        }
+        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            public boolean onPreDraw() {
+                try {
+                    if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                } catch (Throwable ignore) {}
+                ipqShiftPaneNow(dec, fromCenter, opening);
+                return true;
+            }
+        });
+    }
+
+    private static void ipqShiftPaneNow(final View dec, final int fromCenter,
+                                        final boolean opening) {
+        if (dec == null) return;
+        View mover = ipqFindPlayerMover(dec);
+        if (mover == null) return;
+        int toCenter = ipqCoverCenter(dec);
+        if (toCenter <= 0) return;
+        float want = mover.getTranslationX() + (fromCenter - toCenter);
+        if (Math.abs(want) < dp(6)) {
+            AmLog.i(TAG, "ipq: pane shift negligible from=" + fromCenter + " to=" + toCenter);
+            return;
+        }
+        mover.animate().cancel();
+        mover.setTranslationX(want);
+        final long until = sIpqReturnAnimUntil;
+        mover.animate().translationX(0f).setDuration(280L)
+                .setInterpolator(new android.view.animation.LinearInterpolator())
+                .withEndAction(new Runnable() {
+                    public void run() {
+                        mover.setTranslationX(0f);
+                        if (sIpqReturnAnimUntil == until) sIpqReturnAnimUntil = 0L;
+                    }
+                }).start();
+        AmLog.i(TAG, "ipq: pane shift " + (opening ? "open" : "close")
+                + " tx=" + want + " -> 0 from=" + fromCenter + " to=" + toCenter
+                + " mover=" + mover.getClass().getSimpleName() + " id=" + idName(mover));
+    }
+
+    /** 收起时 AM++ 会立刻把半屏布局切成整屏。先给播放页容器一个「负位移」抵消这次布局跳变，
+     *  让它看起来还停在半屏；再和面板一起 280ms 线性推回 0。 */
+    private static void ipqCloseShift(final View dec, final int fromCenter, final int fullCenter) {
+        if (dec == null || fromCenter <= 0 || fullCenter <= 0) {
+            amppSetLyricsExpanded(false);
+            return;
+        }
+        View mover = ipqFindPlayerMover(dec);
+        if (mover == null) {
+            AmLog.i(TAG, "ipq: close shift no mover, collapse directly");
+            amppSetLyricsExpanded(false);
+            return;
+        }
+        float offset = fromCenter - fullCenter;   // 负值：先把视觉位置钉在左边
+        long until = android.os.SystemClock.uptimeMillis() + 340L;
+        sIpqReturnAnimUntil = until;
+        mover.animate().cancel();
+        mover.setTranslationX(offset);
+        amppSetLyricsExpanded(false);
+        final View m = mover;
+        final long guard = until;
+        m.animate().translationX(0f).setDuration(280L)
+                .setInterpolator(new android.view.animation.LinearInterpolator())
+                .withEndAction(new Runnable() {
+                    public void run() {
+                        m.setTranslationX(0f);
+                        if (sIpqReturnAnimUntil == guard) sIpqReturnAnimUntil = 0L;
+                    }
+                }).start();
+        AmLog.i(TAG, "ipq: close shift " + offset + " -> 0 from=" + fromCenter
+                + " full=" + fullCenter + " mover=" + mover.getClass().getSimpleName()
+                + " id=" + idName(mover));
+    }
+
+    /** 收起歌词会让左栏从半屏布局瞬移回整屏。先在下一帧把视觉位置补回半屏，
+     *  再用 650ms 线性位移归零；比 AM++ 直接切布局慢，和面板收起的观感接上。 */
+    private static void ipqAnimateReturn(final View dec, final View mover,
+                                         final int fromCenter, final int token) {
+        if (dec == null || mover == null || fromCenter <= 0) return;
+        final long until = android.os.SystemClock.uptimeMillis() + 720L;
+        sIpqReturnAnimUntil = until;
+        final android.view.ViewTreeObserver vto = dec.getViewTreeObserver();
+        if (vto == null || !vto.isAlive()) {
+            ipqReturnNow(dec, mover, fromCenter, token);
+            return;
+        }
+        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            public boolean onPreDraw() {
+                try {
+                    if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                } catch (Throwable ignore) {}
+                ipqReturnNow(dec, mover, fromCenter, token);
+                return true;
+            }
+        });
+    }
+
+    private static void ipqReturnNow(final View dec, final View mover,
+                                     final int fromCenter, final int token) {
+        if (dec == null || mover == null) return;
+        if (sIpqOn || sIpqOpenToken != token) return;
+        int toCenter = ipqCoverCenter(dec);
+        if (toCenter <= 0) return;
+        float tx = mover.getTranslationX();
+        float want = tx + (fromCenter - toCenter);
+        if (Math.abs(want) < dp(18)) {
+            mover.setTranslationX(0f);
+            sIpqReturnAnimUntil = 0L;
+            AmLog.i(TAG, "ipq: return already home");
+            return;
+        }
+        mover.animate().cancel();
+        mover.setTranslationX(want);
+        final long until = sIpqReturnAnimUntil;
+        mover.animate().translationX(0f).setDuration(650L)
+                .setInterpolator(new android.view.animation.LinearInterpolator())
+                .withEndAction(new Runnable() {
+                    public void run() {
+                        mover.setTranslationX(0f);
+                        if (sIpqReturnAnimUntil == until) sIpqReturnAnimUntil = 0L;
+                    }
+                }).start();
+        AmLog.i(TAG, "ipq: return animate tx=" + want + " -> 0 from="
+                + fromCenter + " to=" + toCenter);
+    }
+
 
     private static void closeIpq() {
         if (sIpqClosing) return;
@@ -5480,16 +5806,17 @@ public class LandscapeCore {
         // 关队列时不要立刻把真实左栏放出来：AM 还是 QUEUE，放出来会先闪一下队列页。
         // 快照继续盖着，等 closeIpqNow 把 pane 真正切回 SONG 再揭。
         final View dec0 = sActivity == null ? null : sActivity.getWindow().getDecorView();
-        ipqHideCurtain();
-        // 面板滑出时快照要从「左半裁剪」恢复成整屏页面，把面板身后和右边缘一起盖住。
-        if (dec0 != null) ipqExpandSnapshot(dec0);
         if (!animate) {
             closeIpqNow(prewarm, false, closeToken);
             return;
         }
-        // 收回也走一段反向位移：面板向右滑出，滑完再真正拆视图。
-        // 不做淡出，避免滑出过程中透出底层 AM 的转场。
+        // 关闭也走原生歌词收起的观感：面板原地淡出，同时让 AM++ 把封面滑回中间；
+        // 不再手工做「先补位再平移」的补间。
         sIpqClosing = true;
+        if (Boolean.FALSE.equals(sLyricsBeforeQueue)) {
+            ipqHideLyricsOnce();
+            amppSetLyricsExpanded(false, true);
+        }
         // 不在关闭动画开始时切 SONG：快速点 X 时 AM 的 QUEUE 过渡可能还在跑，
         // 这一下会把过渡打断，等面板拆掉后再切（closeIpqNow）。
         try {
@@ -5500,14 +5827,13 @@ public class LandscapeCore {
                     closeIpqNow(prewarm, true, closeToken);
                 }
             };
-            // 不再横向滑出：面板左缘滑过屏幕时，即使只有 90ms，也会被看成一条
-            // 灰色竖条/隔断。改成原位淡出，面板边缘不动，背后是整屏快照，不会露缝。
+            // 收回和展开完全对称：面板原地 280ms 线性淡出，封面同步线性滑回中间。
             ov.animate().alpha(0f)
-                    .setDuration(120L)
-                    .setInterpolator(new android.view.animation.AccelerateInterpolator())
+                    .setDuration(280L)
+                    .setInterpolator(new android.view.animation.LinearInterpolator())
                     .withEndAction(finish).start();
             // 动画被打断/视图被摘走时兜底，避免 sIpqClosing 卡死。
-            ov.postDelayed(finish, 140L);
+            ov.postDelayed(finish, 320L);
             AmLog.i(TAG, "ipq: closing animate");
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq: closing animate FAILED", t);
@@ -5518,9 +5844,7 @@ public class LandscapeCore {
 
     private static void closeIpqNow(boolean prewarm, boolean paneAlready, int closeToken) {
         final Boolean lyricsWant = sLyricsBeforeQueue;
-        ipqHideCurtain();
         final View decNow = sActivity == null ? null : sActivity.getWindow().getDecorView();
-        if (decNow != null) ipqExpandSnapshot(decNow);
         // 先不揭真实左栏、也不撤快照：这一刻 AM 往往还是 QUEUE，揭开会露出队列页左半边。
         // ipqReassertSong 里会等 pane 真变 SONG 后再 ipqShowLiveLeft + ipqUnfreeze。
         try {
@@ -5580,6 +5904,7 @@ public class LandscapeCore {
         // 关键：把进入队列前的歌词状态原样还回去。用户主动收起的「只留封面」不能被 AM++ 的 SONG 默认展开覆盖。
         // 不在这里调：closeIpqNow 结束时统一重试，避开刚被 QUEUE 过渡吞掉的那一帧。
         repairLandscapeLyrics(sActivity, "close");
+        if (!Boolean.FALSE.equals(lyricsWant)) ipqRestoreLyricsAlpha();
         final View dec = decNow;
         if (dec != null) {
             restoreLeftPaneGeometry(dec);
@@ -5589,6 +5914,7 @@ public class LandscapeCore {
                     ipqForceArtwork(dec);
                     restoreLeftPaneGeometry(dec);
                     normalizeBottomButtons();
+                    ipqRestoreLyricsAlpha();
                     repairLandscapeLyrics(sActivity, "close+300");
                 }
             }, 300);
@@ -5605,7 +5931,6 @@ public class LandscapeCore {
             }, 1600);
         }
         sLyricsBeforeQueue = null;
-        sIpqSnapDx = 0;
         ipqReassertSong(lyricsWant, closeToken, decNow);
         ipqScheduleRevealAfterSong(decNow, closeToken);
     }
@@ -5619,10 +5944,6 @@ public class LandscapeCore {
         ipqShowLiveLeft(dec);
         restoreLeftPaneGeometry(dec);
         ipqForceArtwork(dec);
-        // 之前这里是 ipqUnfreeze(0)：快照淡出 220ms，期间旧快照里的歌词和真实左栏歌词
-        // 会并排重叠（快照为了对齐封面被左裁过，歌词整体偏左）。pane 已经是 SONG 了，
-        // 直接撤掉快照，硬切一帧，比双歌词幽灵更干净。
-        ipqDropFreeze();
         AmLog.i(TAG, "ipq: close reveal pane=" + pane + " force=" + force);
     }
 
