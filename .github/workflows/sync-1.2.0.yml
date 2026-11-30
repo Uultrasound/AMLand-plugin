@@ -1,0 +1,28 @@
+name: sync-1.2.0
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download bundle
+        run: curl -fsSL "https://aka.doubaocdn.com/s/aWOjpgHwdb" -o /tmp/amland-src.tar.gz
+      - name: Apply 1.2.0 source
+        run: |
+          tar -xzf /tmp/amland-src.tar.gz -C .
+          rm -f .github/workflows/sync-1.2.0.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md README.md src/io/github/uultrasound/amland/plugin/LandscapeCore.java .github/workflows/sync-1.2.0.yml
+          git commit -m "release: AMLand 1.2.0 source"
+          git push
