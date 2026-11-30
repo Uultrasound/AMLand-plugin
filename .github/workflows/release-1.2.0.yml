@@ -1,0 +1,54 @@
+name: release-1.2.0
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build plugin
+        run: ./build.sh
+        env:
+          SDK: ${{ env.ANDROID_HOME }}
+
+      - name: Verify artifact
+        run: |
+          ls -l dist/amland-1.2.0.zip
+          unzip -p dist/amland-1.2.0.zip plugin.json | grep '"versionName": "1.2.0"'
+          unzip -p dist/amland-1.2.0.zip plugin.json | grep '"versionCode": 1200'
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.2.0 dist/amland-1.2.0.zip \
+            --target "$GITHUB_SHA" \
+            --title "AMLand 1.2.0" \
+            --notes "横屏队列面板改为只驱动插件自己的右栏，不再切 AM 原生 QUEUE pane；开合与 AM 原生歌词展开/收起同一节奏（280ms 线性淡入淡出 + applyPanePresentation(true)）。"
+
+      - name: Remove one-off workflow
+        run: |
+          git rm .github/workflows/release-1.2.0.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: remove one-off 1.2.0 release workflow"
+          git push
