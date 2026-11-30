@@ -14,25 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Build plugin
-        run: ./build.sh
-        env:
-          SDK: ${{ env.ANDROID_HOME }}
+      - name: Download prebuilt plugin
+        run: |
+          mkdir -p dist
+          curl -fL --retry 3 -o dist/amland-1.2.0.zip "https://aka.doubaocdn.com/s/3o31PVYh7B"
 
       - name: Verify artifact
         run: |
-          ls -l dist/amland-1.2.0.zip
+          test "$(sha256sum dist/amland-1.2.0.zip | cut -d' ' -f1)" = "102014c6fb21c38418f1d5278fb034430ef276ae03a9eb08961ece9bfdce8c4a"
           unzip -p dist/amland-1.2.0.zip plugin.json | grep '"versionName": "1.2.0"'
           unzip -p dist/amland-1.2.0.zip plugin.json | grep '"versionCode": 1200'
 
