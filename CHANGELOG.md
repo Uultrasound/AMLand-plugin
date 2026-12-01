@@ -1,5 +1,141 @@
 # Changelog
 
+## 1.3.0
+- 正式版发布：汇总 1.2.x 的横屏队列、歌词联动、转场黑幕、日志页配色等改动。
+- 横屏转场改为纯黑幕布：旧窗口先铺黑，新 Activity 首帧黑底，播放页可见后立即撤幕；不再露 AM 主页/彩色方块背景。
+- 插件设置/日志页适配深浅色主题，修正白底白字；导出日志按钮改为蓝色圆角样式。
+
+## 1.2.28
+- 重做插件设置/日志页：不再白底白字，按深浅色主题取色，正文深灰、标题黑色加粗。
+- 标题与正文分开，去掉重复的「AMLand 横屏」；正文支持选中复制。
+- 导出按钮改成蓝色圆角、白字、48dp 高，和页面留出间距。
+- 页面加白色/深色圆角卡片背景，避免直接贴宿主白底。
+
+## 1.2.27
+- 缩短黑幕：撤幕条件从“SHEET_EXPANDED + artwork drawable 都就绪”改成“全屏播放页 player_fragments_host / player_container 真的可见”。
+- 这样 AM 播放页一出来就撤黑，不再等封面/歌词/队列全部加载完；预计黑屏从 6~7 秒降到 2~3 秒。
+- 仍保留 1.2.26 的提前挂幕，避免中间闪 AM 主页/彩色方块。
+
+## 1.2.26
+- 修 1.2.25 的黑幕晚挂问题：不再等 `decor.isAttachedToWindow()` 和宽高，`onCreate.after` 直接把黑幕 add 到 decor 上，MATCH_PARENT 首次 layout 铺满。
+- 目标是消掉 1.2.25 黑幕中间闪一下 AM 主页（约 2.3–2.5s）的鬼影；黑幕仍保持到播放页/封面就绪或 6s 上限。
+
+## 1.2.25
+- 按用户建议改成“纯黑幕布”：转屏前在旧窗口铺纯黑，多等 300ms 让 ActionSheet 真正关掉，再等两帧让黑幕进 old-window snapshot。
+- 新 Activity 首帧窗口背景改为纯黑；新窗口遮罩也改为纯黑，不再贴旧播放页/封面渐变色。
+- 黑幕最多盖 6 秒，等播放页和封面真就绪后再淡出；期间吃掉触摸，避免误操作。
+- 关闭旧窗口快照路径，避免 1.2.24 里“旧竖屏画面被转 90° 后一直挂到 5 秒”的鬼影。
+
+## 1.2.24
+- 转屏时给 WindowManager 设 `rotationAnimation=JUMPCUT`，尝试跳过 MIUI 的旧窗口缩小小卡片动画。
+- 重新启用新 Activity 的旧帧遮罩；遮罩不再固定 900ms 淡出，而是最多等 2.6s，`rotationCoverReady` 真就绪后再淡出，覆盖 AM 的灰壳。
+- 去掉 1.2.23 在当前旧窗口上叠加静态帧的做法（旧帧来不及参与系统 snapshot，反而会留下小卡片里的菜单）。
+
+## 1.2.23
+- 转横屏前先关三点菜单，避免菜单窗口跟着 Activity 旋转、系统多等一轮窗口动画。
+- 抓一张干净播放页静态帧铺在当前窗口，等一帧画出来后再 setRequestedOrientation；系统 old-window snapshot 不再抓进菜单/灰底。
+- 新 Activity 的 window background 从纯封面主色改成旧播放页截图（按目标方向旋转后 FILL），Activity 重建后的灰壳阶段直接接上旧帧。
+- 新 Activity 只在系统配置仍是竖屏（或 requestedOrientation 还是 PORTRAIT）时才补转，避免配置已横屏还再 set 一次导致二次 relaunch。
+
+## 1.2.19
+- 关闭面板的同一帧就把代理热区放回 `VISIBLE`，不再等 `tick`。原来面板滑走后有约 0.3–0.5 秒队列按钮裸露，第一下会落到 AM++ 原生按钮上并 `selectPane(QUEUE)`，这是 1.2.15 录屏 2.0s 左侧原生队列的直接来源。
+- 关闭收尾同时把原生 `NewPlayerQueueViewFragment` 的 view 和队列根压成 `GONE`，并在 `close` 的 +300/+900 两拍继续压，防止 AM 的 pane 状态和 fragment 生命周期不同步、晚一拍又露“继续播放”。
+- 预热根关闭态从 `INVISIBLE` 改为 `GONE`，避免它仍参与 AM 左栏布局、被左栏一挪就带出来；重新挂载前再放回 `VISIBLE`，保证列表不是 0x0。
+- 保留 1.2.15 的“只走预热”、1.2.16 的预热重试、1.2.17 的关闭滑出、1.2.18 的 `performClick` 拦截。
+
+## 1.2.18
+- 拦截 `View.performClick`：命中我们的队列按钮时只走 AMLand 面板，不再执行 AM++ 原生队列 listener。避免代理热区没盖住时，物理点击把原生 QUEUE pane 打开。
+- 保留 1.2.15 的“只走预热”、1.2.16 的预热重试、1.2.17 的关闭滑出。
+
+## 1.2.17
+- 关闭队列不再整块 alpha 淡出：面板半透明期间歌词会透上来，和队列行叠成两层字。改为保持不透明、整块向右滑出 280ms，滑完再拆。
+- 1.2.15 的“只走预热、不召原生 QUEUE”和 1.2.16 的预热重试保留。
+
+## 1.2.16
+- 1.2.15 断开原生队列后，预热失败会直接报错；这版在面板内自动重建预热，最多重试两次（间隔 160ms），仍不召唤原生 QUEUE。
+- 等待预热的上限从 45 tick 放宽到 90 tick，给慢机重建 Fragment 留时间。
+- 保留 1.2.15 的“绝不回退原生队列”与 1.2.14 的根视图隐藏。
+
+## 1.2.15
+- 彻底断掉原生 AM QUEUE 线路：`ipqAttach` 不再 `findByIdName("queue_main_content")` 回退到原生队列，也删除 `amppSelectPane("QUEUE")` 兜底。队列只允许使用我们预热的 `NewPlayerQueueViewFragment` 列表。
+- 预热未就绪时只等待/报错，不再召唤原生 QUEUE pane；避免关闭侧栏后原生队列页透明地压在播放页上。
+- 1.2.14 的预热根 `INVISIBLE` 收尾保留。
+
+## 1.2.14
+- 修复关闭队列后 `历史记录 / 继续播放` 和旧封面残留在播放页上的问题：预热根在队列挂载完成、关闭、转屏前统一设 `INVISIBLE`，不再只靠 `alpha 0.01 + translationX` 藏在屏幕外。
+- 队列重新打开前短暂恢复预热根可见（仍在屏幕外、alpha 0.01），保证 RecyclerView 继续绑定新数据，再挂到侧栏后立刻隐藏。
+- 1.2.13 的 ActionSheet 关闭、封面缓存、首帧窗口背景保留。
+
+## 1.2.13
+- ActionSheet 关闭改成遍历 support/native FragmentManager，真正 dismiss 后再转屏；等待从 190ms 降到 50ms，减少 1.2.12 的额外延迟。
+- 旋转前缓存当前封面 bitmap 到 `sIpqCoverBmp`，新 Activity 的 `artwork_image` 空窗可直接补图。
+- 封面主色遮罩去掉 `mode()` 竞态限制，最短保留 500ms，并只在 `SHEET_EXPANDED + artwork 就绪` 时提前淡出，避免新 Activity 主页误判导致遮罩早退。
+- 新 Activity `onCreate` 前把 Window 背景设为封面主色，压掉首帧白/紫闪。
+- 旧窗口快照仍关闭，不参与转场。
+
+## 1.2.12
+- 转场去菜单残影：点击“横屏模式”后先 dismiss AM 原生 ActionSheet，等 190ms 关闭动画走完再 `setRequestedOrientation`，不再把整个菜单一起转成横条。
+- 新增封面主色遮罩：旋转前只取当前封面主色，不画旧窗口；新 Activity 铺一层同色渐变，等播放页和封面就绪后 240ms 淡出。用来遮住新 Activity 的紫色主页、白色占位和灰色播放器壳。
+- 旧窗口快照仍然关闭（`ROTATION_SNAPSHOT_ENABLED=false`），不参与转场。
+- 保留 1.2.6–1.2.8 性能优化；1.2.11 回滚基线不变。
+
+## 1.2.11
+- 回滚：关闭 1.2.9/1.2.10 的旧窗口快照遮罩。AM 在 `setRequestedOrientation` 后先重建 Activity，旧窗口和方向时序不可控；快照会变成屏幕中间横条，甚至抓到旧主页，反而把漏背景时间拉长。
+- 保留 1.2.6–1.2.8 的性能优化（队列预热延后、旋转前收队列、扫描降频、tick 放宽），转场表现回到 1.2.8 基线。
+- 快照代码保留但由 `ROTATION_SNAPSHOT_ENABLED=false` 关闭，后续要做“保窗口/旧帧”时再单独开实验分支。
+
+## 1.2.10
+- 修复 1.2.9 快照遮罩在“窗口还没真正转成横屏”时就挂上，导致旧画面变成屏幕中间一条横向小卡片的问题；现在等 decor 宽度 > 高度后再挂，旋转前每 50ms 重试，最多等 1200ms。
+- 快照改为只抓 `player_fragments_host` 播放页宿主，不再把三点菜单/底部 sheet 一起抓进快照，避免旧菜单在转场里出现鬼影。
+- 快照仍只抓第一次竖屏进横屏；回竖屏/超时/重复旋转会摘掉旧遮罩并回收位图。
+
+## 1.2.9
+- 漏背景修复：横屏旋转前抓一张旧播放页快照，Activity 重建后的新窗口首帧先显示这张快照，等 AM 自己画出横屏首帧后再淡出，遮住原来会露出的 AM 灰底/背景空窗。
+- 快照只抓一次：只在第一次从竖屏进横屏时抓，`onCreate` 的 re-ensure 不会重复抓横屏画面；从横屏回竖屏会主动回收。
+- 快照为半分辨率 ARGB 位图，旋转 90° 后铺满横屏窗口；如果 AM 首帧慢于 900ms，仍会先露快照再淡出。
+
+## 1.2.8
+- 性能：横屏落地后的队列预热从 1200ms 推迟到 2800ms，避开 AM 首帧；K40S 上 23.160 的 `doFrame 280ms` 不再和转场抢主线程。
+- 性能：横屏旋转前把队列浮层直接藏掉，不再让旧窗口带着队列卡片参与转场；新窗口仍按重建后的 clean player 处理。
+- 性能：`normalizeBottomButtons` 复用 `sQBtnComment/sQBtnQueue` 缓存，挂得住就不再每 tick 全树 `collectButtonsRaw`。
+- 性能：歌词模糊兜底从每 500ms 扫一次放宽到 1500ms；`forceSheetOpaque` 从 3 次补偿减到 2 次。
+- 性能：横屏稳定 2.5 秒后 tick 从 500ms 放宽到 1000ms，减少稳态全树复查。
+
+## 1.2.7
+- 回归：自定义“清除”只触发 `header_queue_history` 的原生清除，仍然只清播放历史，不动“继续播放”队列；不再走 `clearQueueSection`/`ACTION_CLEAR_QUEUE_SECTION` 兜底。
+- 历史为空时 `E6.a()` 本来就不会弹确认框（`a0.h0=false` 直接 return），现在按这个原生语义处理并打 `clear history empty` 日志。
+
+## 1.2.6
+- 性能：横竖屏切换后的前 300ms 只做轻量方向校验，`uiTweak` 里的全树间距/材质扫描、`queueTweak` 的预热和队列捕获延后，避免和 AM 的 Activity relaunch/layout 抢主线程。
+- 性能：`tuneLandscapeSpacing` 增加布局签名，尺寸不变时不再每 500ms 遍历整棵 View 树；`bottom safe shift` 日志只在数值变化时打印。
+- 性能：`findRightQueue` 增加右栏列表缓存；队列关闭时不再每 tick 全树扫描 `queue_main_content`。
+- 性能：队列材质/文字样式限制为 1.6s 一次；`ipqPatrolArtwork` 从 700ms 放宽到 900ms，并在首次 `SecurityException` 后关闭 MediaSession 取图，避免每 900ms 抛异常 + 打整段堆栈。
+
+## 1.2.5
+- 明确区分两个同 id 的 `header_history_container`：`header_queue_history` 的“清除”只清媒体库播放历史，且历史为空时 `E6.a()` 直接 return，所以 `performClick=true` 也不会弹确认框；`header_queue_section` 才是“播放队列”的清除。
+- 自定义“清除”现在只对 `header_queue_section` 的原生按钮执行 `performClick`，跳过历史 header；找不到有效 section 按钮时退回服务层 `clearQueueSection()`。
+- 新增 `layout=...` 日志，可直接确认拿到的是 history 还是 section。
+
+## 1.2.4
+- “清除”按钮改走同进程 `MediaPlaybackService` 的 `Q.i.clearQueueSection()` / `Q.h.clearQueueSection()`，不再只依赖 MediaSession 自定义 action；`H0(0)` 只作为兜底。
+- 增加 `ipq: clear found / via Y9.f / via controller / service failed` 日志，可直接判断服务实例和控制器的状态。
+- debug 广播新增 `clear` 命令，便于不注入触摸也能复现。
+
+## 1.2.3
+- 修复队列右栏“清除”按钮偶发点击无效：原先 `performClick` 可能命中 `header_history_container` 里已 GONE、binding 已为空的 `clear_button`，`performClick` 返回 true 但实际没清；预热使用中 `findByIdName` 又会跳过预热子树，直接报 `no clear button`。现在改为直接调用 AM 的 `ACTION_CLEAR_QUEUE_SECTION`，失败再按当前可见的原生按钮兜底。
+- 清理按钮不再依赖 `sPrewarmClearRef`：预热 root 里有两个同 id 的 `clear_button`，按 `isShown()` 优先挑当前真正可见的那个，并在日志里打印候选状态。
+
+## 1.2.2
+- 修「Activity 重建后播放队列偶发一直载入」的根因：旧预热 `FrameLayout` 已随旧 decor 销毁，但 `sPrewarmRootRef` 仍非 null，`maybePrewarmQueue` 误以为“已在预热”直接 return，点击时又不 post 新预热，只能空等 45 tick 后自动关闭。现在以 root/rv 是否真正挂在当前 decor 上为准，重建时清掉旧引用并重新预热。
+- `resetStaleAfterDecorChange` 无条件回收预热 fragment；横竖屏切换、从列表回播放页、Activity 重建后不再复用旧 View。
+
+## 1.2.1
+- 修复偶发“播放队列一直停在载入播放队列…”：预热失败/挂载异常不再只静默置 `sIpqOn=false`，会把占位字改成明确的失败提示，并加 3 秒看门狗。
+- 修复空面板点击穿透：面板 `FrameLayout` 现在消费触摸，列表没挂上时点空白区域不会误触后面的歌词/播放控件。
+- 队列打开时若预热曾失败，会清掉失败标记并异步重新预热一次；不再把一次失败锁死整个横屏会话。
+- `RecyclerView` 首次 layout 前 `childCount=0` 时，改用 adapter 的 `getItemCount()` 判断是否已有歌曲，及时撤掉占位字。
+- 点击队列不再在回调线程里同步创建预热 fragment，慢机上避免点一下先卡几百毫秒。
+
 ## 1.2.0
 - 版本号升级到 1.2.0（versionCode 1200）。
 - 横屏队列面板改为只驱动插件自己的右栏，不再切 AM 原生 `QUEUE` pane：左栏播放页保持 SONG 状态，不会出现双封面、整页位移或队列页残影。
