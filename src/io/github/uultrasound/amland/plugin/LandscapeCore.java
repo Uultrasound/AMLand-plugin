@@ -39,6 +39,10 @@ public class LandscapeCore {
     private static final boolean QUEUE_DOCK_ENABLED = false;
     /** iPad 方案：把播放页宿主放宽到整屏（和 dock 互斥，先只留一个开着）。 */
     private static final boolean QUEUE_WIDEN_ENABLED = false;
+    /** 横屏落地后先让 AM 自己画完首帧，再开始建队列预热，避免 280ms 的 doFrame 抢在转场里。 */
+    private static final long PREWARM_AFTER_LANDSCAPE_MS = 2800L;
+    /** 1.2.11：旧窗口快照在 AM 的 relaunch/方向时序下会变成横条或抓到旧主页，先关闭。 */
+    private static final boolean ROTATION_SNAPSHOT_ENABLED = false;
     private static final String TARGET_PKG = "com.apple.android.music";
     private static Activity sActivity;
     private static Context sAppCtx;
@@ -57,6 +61,19 @@ public class LandscapeCore {
     private static int sLastLoggedState = -99;
     private static boolean sWant = false;
     private static boolean sAppliedLandscape = false;
+    // 1.2.9：旋转前抓一张旧窗口快照，新 Activity 首帧先盖上去，避免 AM 灰底/背景空窗露出来。
+    private static android.graphics.Bitmap sRotationSnapshot;
+    /** 1.2.12：不画旧帧，只取封面主色/渐变色，在新 Activity 上铺一层纯色遮灰。 */
+    private static int sRotationCoverColor;
+    private static boolean sRotationCoverArmed;
+    private static long sRotationCoverAtMs;
+    private static WeakReference<View> sRotationCoverOverlayRef = new WeakReference<>(null);
+    private static long sRotationSnapshotAtMs;
+    private static long sRotationSnapshotAttachAtMs;
+    private static WeakReference<View> sRotationOverlayRef = new WeakReference<>(null);
+    private static WeakReference<View> sOldFreezeRef = new WeakReference<>(null);
+    /** 1.2.25：转屏前的纯黑幕布；旧窗口 snapshot 是黑的，MIUI 缩成卡片也不会露出播放页/菜单。 */
+    private static WeakReference<View> sOldBlackCurtainRef = new WeakReference<>(null);
     private static boolean sRestoring = false;
     private static boolean sWatching = false;
     private static boolean sInFg = false;
@@ -123,6 +140,26 @@ public class LandscapeCore {
                 AmLog.e(TAG, "hook setRequestedOrientation FAILED", th);
             }
             try {
+                // 1.2.13：新 Activity 的首帧窗口背景先设成封面主色，避免先闪白/紫；content 起来后自然盖住。
+                XposedHelpers.findAndHookMethod(Activity.class, "onCreate", new Object[]{Bundle.class, new XC_MethodHook() {
+                    protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
+                        Activity activity = (Activity) methodHookParam.thisObject;
+                        if (activity == null || !LandscapeCore.sRotationCoverArmed
+                                || !LandscapeCore.sWant) return;
+                        LandscapeCore.setRotationAnimationJumpcut(activity);
+                        try {
+                            // 1.2.25：新窗口第一帧直接纯黑，不再贴旧帧；黑屏等播放页加载好再撤。
+                            activity.getWindow().setBackgroundDrawable(
+                                    new android.graphics.drawable.ColorDrawable(0xFF000000));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }});
+                AmLog.i(TAG, "hook window background OK");
+            } catch (Throwable th) {
+                AmLog.e(TAG, "hook window background FAILED", th);
+            }
+            try {
                 XposedHelpers.findAndHookMethod(Activity.class, "onCreate", new Object[]{Bundle.class, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.2
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         Activity activity = (Activity) methodHookParam.thisObject;
@@ -133,6 +170,9 @@ public class LandscapeCore {
                         if (LandscapeCore.sAppCtx == null) {
                             Context unused2 = LandscapeCore.sAppCtx = activity.getApplicationContext();
                         }
+                        // 新横屏窗口一创建就把旧窗口快照盖上去；等 AM 自己画出首帧后再淡出。
+                        LandscapeCore.maybeAttachRotationSnapshot(activity);
+                        LandscapeCore.maybeAttachRotationCover(activity);
                         // 旋转会重建 Activity，新窗口默认回到竖屏，而 AM 未必会再调一次 setRequestedOrientation。
                         // 这里在重建后主动兜一次横屏，避免“转了又弹回竖屏”。
                         final Activity a = activity;
@@ -140,8 +180,15 @@ public class LandscapeCore {
                         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                             public void run() {
                                 try {
+                                    // 1.2.23：只在系统配置还是竖屏时才补转。新 Activity 通常
+                                    // requestedOrientation=-1，但配置已经是横屏，旧条件会在
+                                    // 300ms 后再 setRequestedOrientation 一次，等于二次 relaunch。
+                                    android.content.res.Configuration cfg =
+                                            a.getResources().getConfiguration();
                                     if (wantLang && LandscapeCore.sWant && LandscapeCore.mode()
-                                            && a.getRequestedOrientation() != LandscapeCore.LANDSCAPE) {
+                                            && (cfg.orientation
+                                            != android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                                            || a.getRequestedOrientation() == LandscapeCore.PORTRAIT)) {
                                         AmLog.i(LandscapeCore.TAG, "onCreate -> re-ensure landscape");
                                         LandscapeCore.setLandscape(a);
                                     }
@@ -168,6 +215,9 @@ public class LandscapeCore {
                         if (LandscapeCore.sAppCtx == null) {
                             Context unused2 = LandscapeCore.sAppCtx = activity.getApplicationContext();
                         }
+                        // onCreate 时如果系统配置还没切到横屏，onResume 再兜一次遮罩。
+                        LandscapeCore.maybeAttachRotationSnapshot(activity);
+                        LandscapeCore.maybeAttachRotationCover(activity);
                     }
                 }});
                 XposedHelpers.findAndHookMethod(Activity.class, "onStop", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.4
@@ -570,8 +620,12 @@ public class LandscapeCore {
                     AmLog.e(LandscapeCore.TAG, "tick FAILED", th);
                 }
                 if (LandscapeCore.sHandler != null) {
-                    // 横屏中或开关开着才需要密集判断，平时放慢到 1500ms，省电省 CPU
-                    long delay = (LandscapeCore.sWant || LandscapeCore.mode()) ? 500L : 1500L;
+                    // 横屏中或开关开着才需要密集判断；转场前 2.5 秒保持 500ms，稳定后放宽到 1s。
+                    long delay = 1500L;
+                    if (LandscapeCore.sWant || LandscapeCore.mode()) {
+                        long landAge = SystemClock.uptimeMillis() - LandscapeCore.sLandscapeAtMs;
+                        delay = (LandscapeCore.sWant && landAge < 2500L) ? 500L : 1000L;
+                    }
                     LandscapeCore.sHandler.postDelayed(this, delay);
                 }
             }
@@ -859,11 +913,11 @@ public class LandscapeCore {
 
     /** AM++ 的「双向歌词模糊」会给原生歌词行写 RenderEffect。偶发情况下它的 runtime
      *  在设置关闭后仍把 effect 留在 View 上；AMLand 不生成模糊，但作为横屏宿主可以做一层兜底：
-     *  每秒扫一次歌词容器，发现 RenderEffect 就清掉，并打日志确认是谁留下的。 */
+     *  每 1.5 秒扫一次歌词容器，发现 RenderEffect 就清掉，并打日志确认是谁留下的。 */
     private static void sweepLyricBlurIfNeeded(Activity a) {
         if (a == null) return;
         long now = SystemClock.uptimeMillis();
-        if (now - sLastLyricBlurSweepAt < 500L) return;
+        if (now - sLastLyricBlurSweepAt < 1500L) return;
         sLastLyricBlurSweepAt = now;
         try {
             View lyrics = id(a, "lyrics_main_content");
@@ -914,10 +968,15 @@ public class LandscapeCore {
         try {
             boolean land = a.getResources().getConfiguration().orientation
                     == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+            long nowUi = SystemClock.uptimeMillis();
+            boolean settling = sOrientationChangedAtMs > 0
+                    && nowUi - sOrientationChangedAtMs < 300L;
             tuneAudioBadge(a, land);
-            tuneLandscapeSpacing(a, land);
-            ensureNativeQueueLeftPane(a, land);
-            styleNativeQueueMaterial(a, land);
+            if (!settling) {
+                tuneLandscapeSpacing(a, land);
+                ensureNativeQueueLeftPane(a, land);
+                styleNativeQueueMaterial(a, land);
+            }
             if (!land) {
                 restoreQueuePanel();
                 resetLyrics(a);
@@ -1027,6 +1086,14 @@ public class LandscapeCore {
                     : a.getResources().getDisplayMetrics().widthPixels;
             int screenH = dec.getHeight() > 0 ? dec.getHeight()
                     : a.getResources().getDisplayMetrics().heightPixels;
+            View pc0 = id(a, "player_container");
+            View lyr0 = id(a, "lyrics_main_content");
+            int sig = screenW * 31 + screenH * 7
+                    + (pc0 == null ? 0 : pc0.getWidth() * 17)
+                    + (lyr0 == null ? 0 : lyr0.getWidth() * 3)
+                    + (sIpqOn ? 1 : 0);
+            if (sig == sSpacingSig) return;
+            sSpacingSig = sig;
             java.util.ArrayList<View> all = new java.util.ArrayList<View>();
             collectViews(dec, all);
             View controls = null;
@@ -1071,7 +1138,8 @@ public class LandscapeCore {
                     volumeDy += bottomShift;
                     rowDy += bottomShift;
                     modeDy += bottomShift;
-                    if (Math.abs(bottomShift) > 1f) {
+                    if (Math.abs(bottomShift - sLastBottomShift) > 1f) {
+                        sLastBottomShift = bottomShift;
                         AmLog.i(TAG, "bottom safe shift=" + bottomShift
                                 + " screenH=" + screenH + " baseBottom=" + baseBottom
                                 + " safe=" + safeBottom + " volBottom=" + (vp[1] + volume.getHeight()));
@@ -1147,6 +1215,21 @@ public class LandscapeCore {
         return null;
     }
 
+    /** 每 500ms 全树扫 queue_main_content 太贵；缓存当前 decor 下的右栏列表。 */
+    private static View findRightQueueCached(Activity a, boolean requireShown) {
+        if (a == null) return null;
+        View cached = sRightQueueRef == null ? null : sRightQueueRef.get();
+        View decor = null;
+        try { decor = a.getWindow().getDecorView(); } catch (Throwable ignore) {}
+        if (cached != null && decor != null && attachedTo(cached, decor)
+                && cached.getWidth() >= 200 && (!requireShown || cached.isShown())) {
+            return cached;
+        }
+        View found = findRightQueue(a, requireShown);
+        if (found != null) sRightQueueRef = new java.lang.ref.WeakReference<View>(found);
+        return found;
+    }
+
     private static void collectByIdName(View v, String name, java.util.List<View> out) {
         if (v == null) return;
         if (name.equals(nameOf(v))) out.add(v);
@@ -1164,8 +1247,10 @@ public class LandscapeCore {
             sNativePcFixLogged = false;
             return;
         }
+        // 队列没开时不要再全树扫 queue_main_content；sQPanelRef 只有队列打开才会被设置。
+        if (!sIpqOn && (sQPanelRef == null || sQPanelRef.get() == null)) return;
         try {
-            View q = findRightQueue(a, true);
+            View q = findRightQueueCached(a, true);
             if (q == null) return;
             View pc = id(a, "player_container");
             if (pc == null || pc.getWidth() < 200) return;
@@ -1194,8 +1279,12 @@ public class LandscapeCore {
             sMatPaneRef = null;
             return;
         }
+        if (!sIpqOn && (sQPanelRef == null || sQPanelRef.get() == null)) {
+            sMatPaneRef = null;
+            return;
+        }
         try {
-            View q = findRightQueue(a, false);
+            View q = findRightQueueCached(a, false);
             if (q == null) {
                 if (SystemClock.uptimeMillis() - sMatProbeAt > 5000) {
                     sMatProbeAt = SystemClock.uptimeMillis();
@@ -1219,6 +1308,9 @@ public class LandscapeCore {
                     & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                     == android.content.res.Configuration.UI_MODE_NIGHT_YES;
             boolean fresh = sMatPaneRef == null || sMatPaneRef.get() != pane || sMatNight != night;
+            long nowStyle = SystemClock.uptimeMillis();
+            if (!fresh && nowStyle - sLastQueueStyleAtMs < 1600L) return;
+            sLastQueueStyleAtMs = nowStyle;
             if (fresh) {
                 sMatPaneRef = new java.lang.ref.WeakReference<View>(pane);
                 sMatNight = night;
@@ -1498,7 +1590,16 @@ public class LandscapeCore {
         sQBtnComment = null;
         sQBtnQueue = null;
         sQProxyRef = null;
+        sRightQueueRef = null;
+        sMatPaneRef = null;
+        sSpacingSig = 0;
         for (int i = 0; i < 4; i++) { sQBtnRefs[i] = null; sQBtnVis[i] = -1; sQBtnAlpha[i] = -1f; }
+        // Activity 重建后旧的预热 root 已经跟着旧 decor 一起被扔掉，但 WeakReference 本身
+        // 还是非 null。若不在这里清掉，下一次点队列会误判“已有预热”，既不重建也不报错，
+        // 只能干等 45 个 tick 后自动关闭（酷安反馈的“载入播放队列…”就是这个状态）。
+        dropPrewarmFragment();
+        sPrewarmFailed = false;
+        AmLog.i(TAG, "decor changed -> prewarm reset");
         if (sIpqOn || sIpqOv != null) {
             boolean wasOpen = sIpqOn;
             Boolean lyricsWant = sLyricsBeforeQueue;
@@ -1652,6 +1753,35 @@ public class LandscapeCore {
 
     /** AM++ 的 TabletPlayerComponents 会持续把这两颗按钮 setEnabled(false)，tick 里补 true
      *  下一帧又被压回去，视觉上就是一直灰。这里直接在 View.setEnabled 入口拦掉针对这两颗的 false。 */
+    private static boolean sQueueClickGuard;
+
+    /** 1.2.18：代理热区一旦没盖住队列按钮，物理点击会落到 AM++ 原生队列按钮上，
+     *  它自己会 selectPane(QUEUE)。这里直接拦 View.performClick：只要是我们的队列按钮，
+     *  就只驱动自家面板，原生 listener 一律不执行。 */
+    private static void installQueueClickGuard() {
+        if (sQueueClickGuard) return;
+        try {
+            XposedHelpers.findAndHookMethod(View.class, "performClick", new Object[]{
+                    new XC_MethodHook() {
+                        protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
+                            if (!(p.thisObject instanceof View)) return;
+                            View q = sQBtnQueue == null ? null : sQBtnQueue.get();
+                            if (q == null || p.thisObject != q) return;
+                            p.setResult(Boolean.TRUE);
+                            Activity a = sActivity;
+                            if (a == null) return;
+                            AmLog.i(TAG, "queue click guard: intercept native performClick ipq=" + sIpqOn);
+                            if (sIpqOn) closeIpq();
+                            else startIpq(a);
+                        }
+                    }});
+            sQueueClickGuard = true;
+            AmLog.i(TAG, "queue click guard installed");
+        } catch (Throwable t) {
+            AmLog.e(TAG, "queue click guard FAILED", t);
+        }
+    }
+
     private static void ensureBottomEnableGuard() {
         if (sBottomEnableGuard) return;
         try {
@@ -1675,6 +1805,7 @@ public class LandscapeCore {
     private static void normalizeBottomToggle(View b, boolean selected) {
         if (b == null) return;
         ensureBottomEnableGuard();
+        installQueueClickGuard();
         if (b.isPressed()) b.setPressed(false);
         if (b.getAlpha() < 1f) b.setAlpha(1f);
         if (b.getVisibility() != View.VISIBLE) b.setVisibility(View.VISIBLE);
@@ -1705,6 +1836,23 @@ public class LandscapeCore {
         Boolean expanded = amppLyricsExpanded();
         boolean lyricsSelected = expanded == null || expanded.booleanValue();
         View dec = sActivity == null ? null : sActivity.getWindow().getDecorView();
+        View cb = sQBtnComment == null ? null : sQBtnComment.get();
+        View qb = sQBtnQueue == null ? null : sQBtnQueue.get();
+        // 1.2.8：缓存两颗按钮，挂得住就不再每 tick 全树 collectButtonsRaw。
+        if (dec != null && cb != null && qb != null
+                && attachedTo(cb, dec) && attachedTo(qb, dec)) {
+            if (inWin(cb)[0] > inWin(qb)[0]) {
+                View tmp = cb;
+                cb = qb;
+                qb = tmp;
+                sQBtnComment = new java.lang.ref.WeakReference<View>(cb);
+                sQBtnQueue = new java.lang.ref.WeakReference<View>(qb);
+            }
+            offsetCommentButton(cb);
+            normalizeBottomToggle(cb, lyricsSelected);
+            normalizeBottomToggle(qb, false);
+            return;
+        }
         if (dec != null) {
             java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
             collectButtonsRaw(dec, hits);
@@ -1854,6 +2002,8 @@ public class LandscapeCore {
 
     private static void queueTweak(Activity a) {
         ensureTapProxy(a);
+        long nowQ = SystemClock.uptimeMillis();
+        if (sOrientationChangedAtMs > 0 && nowQ - sOrientationChangedAtMs < 300L) return;
         maybePrewarmQueue(a);
         autoCaptureQueue(a);
         if (!QUEUE_DOCK_ENABLED) return;
@@ -2506,9 +2656,27 @@ public class LandscapeCore {
      *  预热视图打在 player_fragments_host 里并整体平移到屏幕外，alpha 0.01，
      *  findByIdName 会跳过带这个 tag 的子树，避免污染正常队列查找。 */
     private static void maybePrewarmQueue(Activity a) {
-        if (a == null || sIpqOn || sPrewarmReady || sPrewarmFailed) return;
-        if (sPrewarmRootRef != null) return;
-        if (SystemClock.uptimeMillis() - sLandscapeAtMs < 1200L) return;
+        if (a == null || sIpqOn || sPrewarmFailed) return;
+        View decor = null;
+        try { decor = a.getWindow().getDecorView(); } catch (Throwable ignore) {}
+        android.widget.FrameLayout root = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
+        View rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+        boolean rootAlive = root != null && decor != null && attachedTo(root, decor);
+        boolean rvAlive = sPrewarmReady && rv != null && root != null && attachedTo(rv, root);
+        if (rvAlive) return;
+        if (sPrewarmReady || sPrewarmRootRef != null) {
+            // 引用在、视图已经不在当前 decor 下：上一轮 Activity 重建留下的尸体，先清掉。
+            if (!rootAlive || sPrewarmReady) {
+                AmLog.i(TAG, "prewarm: stale state reset rootAlive=" + rootAlive
+                        + " ready=" + sPrewarmReady);
+                dropPrewarmFragment();
+                sPrewarmFailed = false;
+            } else {
+                // 预热正在当前 decor 里进行，等它长出来。
+                return;
+            }
+        }
+        if (SystemClock.uptimeMillis() - sLandscapeAtMs < PREWARM_AFTER_LANDSCAPE_MS) return;
         prewarmQueue(a);
     }
 
@@ -2799,6 +2967,20 @@ public class LandscapeCore {
         sPrewarmParentRef = null;
         sPrewarmReady = false;
         sPrewarmUsed = false;
+    }
+
+    /** 预热根只在“屏幕外、alpha 0.01”时应该存在；队列关闭/挂载完成后必须 INVISIBLE，
+     *  否则 AM 把左栏一挪，它就会从面板底下透出“历史记录/继续播放”和旧封面。 */
+    private static void setPrewarmVisible(boolean visible) {
+        try {
+            android.widget.FrameLayout root =
+                    sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
+            if (root != null) {
+                int want = visible ? View.VISIBLE : View.INVISIBLE;
+                if (root.getVisibility() != want) root.setVisibility(want);
+            }
+        } catch (Throwable ignore) {
+        }
     }
 
     private static ViewGroup findSheetRL(View dec) {
@@ -3645,6 +3827,11 @@ public class LandscapeCore {
                 AmLog.i(TAG, "dbg click " + a[1] + " ok");
                 return;
             }
+            if (a[0].equals("clear")) {
+                AmLog.i(TAG, "dbg clear requested");
+                ipqClearQueue(sActivity);
+                return;
+            }
             if (a[0].equals("fade0")) {
                 View rv = findByIdName(root, "queue_main_content");
                 if (rv == null) { AmLog.i(TAG, "dbg fade0: no rv"); return; }
@@ -4144,6 +4331,144 @@ public class LandscapeCore {
         return null;
     }
 
+    private static void collectRaw(View v, String name, java.util.List<View> out) {
+        if (v == null || out == null) return;
+        if (name.equals(idName(v))) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectRaw(g.getChildAt(i), name, out);
+        }
+    }
+
+    /** 原生队列里有两个同 id 的 clear_button（历史记录 / 播放队列 section）。
+     *  findByIdName 会跳过预热子树，而 header_history_container 又被我们 GONE 掉；
+     *  所以按“当前真的可见”优先找，找不到再退回第一个。 */
+    private static View findNativeClear(Activity a) {
+        View dec = a == null ? null : a.getWindow().getDecorView();
+        if (dec == null) return null;
+        java.util.List<View> all = new java.util.ArrayList<View>();
+        collectRaw(dec, "clear_button", all);
+        View first = null;
+        for (View v : all) {
+            boolean shown = v.isShown();
+            AmLog.i(TAG, "ipq: clear candidate " + v.getClass().getSimpleName()
+                    + " shown=" + shown + " enabled=" + v.isEnabled()
+                    + " vis=" + v.getVisibility());
+            if (first == null) first = v;
+            if (shown) return v;
+        }
+        return first;
+    }
+
+    /** 自定义“清除”只对齐 AM 原生“历史记录”的清除，不动播放队列。
+     *  AM 的历史清除在历史为空时本来就不弹确认框，这是预期行为。 */
+    private static void ipqClearQueue(Activity a) {
+        if (a == null) {
+            AmLog.i(TAG, "ipq: clear skipped (no activity)");
+            return;
+        }
+        if (ipqTryNativeHistoryClear(a)) return;
+        AmLog.i(TAG, "ipq: clear history button not found");
+    }
+
+    /** 只找 header_queue_history 的 clear_button。它被 hideHistoryRow 设成 GONE 也没关系：
+     *  E6.a() 自己不看 isShown，只看 binding.a0 和 a0.h0；历史为空时静默返回。 */
+    private static boolean ipqTryNativeHistoryClear(Activity a) {
+        View dec = a == null ? null : a.getWindow().getDecorView();
+        if (dec == null) return false;
+        java.util.List<View> all = new java.util.ArrayList<View>();
+        collectRaw(dec, "clear_button", all);
+        for (View v : all) {
+            View header = ancestorById(v, "header_history_container");
+            Object binding = null;
+            if (header != null) {
+                try { binding = header.getTag(2131362524); } catch (Throwable ignore) {}
+            }
+            Object layoutTag = header == null ? null : header.getTag();
+            String ltag = layoutTag instanceof String ? (String) layoutTag : "";
+            Object player = null;
+            if (binding != null) {
+                try { player = XposedHelpers.getObjectField(binding, "a0"); } catch (Throwable ignore) {}
+            }
+            AmLog.i(TAG, "ipq: clear history candidate shown=" + v.isShown()
+                    + " header=" + (header != null)
+                    + " layout=" + ltag
+                    + " binding=" + (binding == null ? "null" : binding.getClass().getSimpleName())
+                    + " player=" + (player == null ? "null" : player.getClass().getSimpleName()));
+            if (!ltag.contains("header_queue_history")) continue;
+            if (player == null) continue;
+            boolean hasHistory = true;
+            try {
+                Object hv = XposedHelpers.getObjectField(player, "h0");
+                if (hv instanceof Boolean) hasHistory = ((Boolean) hv).booleanValue();
+            } catch (Throwable ignore) {}
+            if (!hasHistory) {
+                AmLog.i(TAG, "ipq: clear history empty (no dialog by design)");
+                return true;
+            }
+            v.setEnabled(true);
+            v.setClickable(true);
+            boolean ok = v.performClick();
+            AmLog.i(TAG, "ipq: clear history performClick=" + ok + " (dialog expected)");
+            return true;
+        }
+        return false;
+    }
+
+    private static View ancestorById(View v, String id) {
+        View cur = v;
+        for (int i = 0; i < 12 && cur != null; i++) {
+            if (id.equals(idName(cur))) return cur;
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        return null;
+    }
+
+    /** 清除按钮走服务里的本地队列管理器，绕开 MediaSession 自定义 action。
+     *  旧方案 H0(0) 在 controller 未连接时 q0 返回 -100，日志却看不出没生效。
+     *  MediaPlaybackService 与 UI 同进程，可以从 ActivityThread.mServices 里拿实例。 */
+    private static boolean clearQueueViaService(Activity a) {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread", false, a.getClassLoader());
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            Object services = XposedHelpers.getObjectField(at, "mServices");
+            Iterable<?> it = null;
+            if (services instanceof java.util.Map) {
+                it = ((java.util.Map<?, ?>) services).values();
+            } else if (services instanceof Iterable) {
+                it = (Iterable<?>) services;
+            }
+            if (it == null) {
+                AmLog.i(TAG, "ipq: clear service map=" + services);
+                return false;
+            }
+            for (Object svc : it) {
+                if (svc == null) continue;
+                String cn = svc.getClass().getName();
+                if (!cn.endsWith("MediaPlaybackService")) continue;
+                AmLog.i(TAG, "ipq: clear found " + cn);
+                Object mgr = XposedHelpers.getObjectField(svc, "Q");
+                if (mgr == null) continue;
+                Object y9 = XposedHelpers.getObjectField(mgr, "i");
+                if (y9 != null) {
+                    XposedHelpers.callMethod(y9, "clearQueueSection");
+                    AmLog.i(TAG, "ipq: clear via Y9.f");
+                    return true;
+                }
+                Object ctrl = XposedHelpers.getObjectField(mgr, "h");
+                if (ctrl != null) {
+                    XposedHelpers.callMethod(ctrl, "clearQueueSection");
+                    AmLog.i(TAG, "ipq: clear via controller");
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "ipq: clear service failed " + t);
+        }
+        return false;
+    }
+
     private static void ensureDebugReceiver() {
         Context ctx = sAppCtx;
         if (ctx == null || sDebugRegistered) return;
@@ -4260,6 +4585,8 @@ public class LandscapeCore {
     private static volatile int sPaneSelectSeq;
     private static boolean sIpqCloseRevealed;
     private static int sIpqTries;
+    /** 1.2.16：预热失败不退回原生 QUEUE，而是在当前面板里重建预热，最多再试两次。 */
+    private static int sIpqPrewarmRetries;
     private static java.lang.ref.WeakReference<ViewGroup> sIpqRvParent;
     private static android.view.ViewGroup.LayoutParams sIpqRvLp;
     private static int sIpqRvIdx = -1;
@@ -4485,6 +4812,7 @@ public class LandscapeCore {
         }
         sIpqPaneAsked = true;
         if (sIpqPrewarmUsed) {
+            setPrewarmVisible(true);
             dec.post(new Runnable() {
                 public void run() { ipqAttach(a, token); }
             });
@@ -4502,21 +4830,33 @@ public class LandscapeCore {
         if (sPrewarmReady && rv != null) {
             sIpqPrewarmUsed = true;
             sIpqPrewarmWait = false;
+            // 1.2.19：关闭态把预热根改成了 GONE，重新挂载前必须放回 VISIBLE，
+            // 否则 rv 在 GONE 的父容器里量出来是 0x0，面板会空。
+            setPrewarmVisible(true);
             AmLog.i(TAG, "ipq: prewarm ready, attach after " + tries + " ticks");
             ipqAttach(a, token);
             return;
         }
-        if (sPrewarmFailed || tries >= 45) {
+        if (sPrewarmFailed && sIpqPrewarmRetries < 2) {
+            // 预热失败多数是 player 容器/子 FragmentManager 还没量好；丢掉重建一次，
+            // 不召唤原生 QUEUE。再失败才告诉用户。
+            sIpqPrewarmRetries++;
+            AmLog.i(TAG, "ipq: prewarm retry " + sIpqPrewarmRetries + " tries=" + tries);
+            dropPrewarmFragment();
+            sPrewarmFailed = false;
+            dec.post(new Runnable() {
+                public void run() { prewarmQueue(a); }
+            });
+            dec.postDelayed(new Runnable() {
+                public void run() { ipqAwaitPrewarm(a, token, dec, tries + 1); }
+            }, 160L);
+            return;
+        }
+        if (sPrewarmFailed || tries >= 90) {
             // 预热彻底失败：面板留着显示错误，不要“点了没反应”直接消失。
             AmLog.i(TAG, "ipq: prewarm failed while waiting tries=" + tries
-                    + " failed=" + sPrewarmFailed);
-            android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
-            if (col != null) {
-                View ph = col.findViewWithTag("ipq_loading");
-                if (ph instanceof TextView) {
-                    ((TextView) ph).setText("队列加载失败，请关闭后重试");
-                }
-            }
+                    + " failed=" + sPrewarmFailed + " retries=" + sIpqPrewarmRetries);
+            ipqShowQueueError("队列加载失败，请关闭面板后重试");
             return;
         }
         dec.postDelayed(new Runnable() {
@@ -4877,6 +5217,9 @@ public class LandscapeCore {
     /** 共享元素转场残留的 transitionAlpha 只在绘制层生效，getAlpha() 看不出来。 */
     private static long sArtPatrolAt;
     private static String sArtPatrolLast = "";
+    /** 这台机器没有 MEDIA_CONTENT_CONTROL，MediaSession 查询必然 SecurityException；
+     *  只记一次，后面直接跳过，别每 900ms 抛一次 + 打整段堆栈。 */
+    private static boolean sMediaSessionArtDenied;
 
     /** 冷启动直接进横屏时 AM 的封面经常不画（drawable 空 / alpha 0 / video_surface 挡着）。
      *  横屏播放态下低频巡一遍，坏了就从缓存或 MediaSession 的专辑图补回去。 */
@@ -4946,6 +5289,7 @@ public class LandscapeCore {
     }
 
     private static android.graphics.Bitmap ipqMediaSessionArt(Activity a) {
+        if (sMediaSessionArtDenied) return null;
         try {
             android.media.session.MediaSessionManager msm =
                     (android.media.session.MediaSessionManager) a.getSystemService(Context.MEDIA_SESSION_SERVICE);
@@ -4962,7 +5306,15 @@ public class LandscapeCore {
                 if (b != null) return b;
             }
         } catch (Throwable t) {
-            AmLog.e(TAG, "media session art FAILED", t);
+            String cn = t.getClass().getName();
+            if (cn.contains("SecurityException")) {
+                if (!sMediaSessionArtDenied) {
+                    sMediaSessionArtDenied = true;
+                    AmLog.e(TAG, "media session art FAILED (permission denied, disabled)", t);
+                }
+            } else {
+                AmLog.e(TAG, "media session art FAILED", t);
+            }
         }
         return null;
     }
@@ -5086,8 +5438,8 @@ public class LandscapeCore {
                 return;
             }
         }
-        if (qr != null && qr.getVisibility() != View.INVISIBLE) {
-            qr.setVisibility(View.INVISIBLE);
+        if (qr != null && qr.getVisibility() != View.GONE) {
+            qr.setVisibility(View.GONE);
             AmLog.i(TAG, "ipq: queue root hidden " + qr.getClass().getSimpleName()
                     + " " + qr.getWidth() + "x" + qr.getHeight());
         }
@@ -5120,6 +5472,7 @@ public class LandscapeCore {
         sIpqOn = true;
         sIpqOpenToken++;
         sIpqTries = 0;
+        sIpqPrewarmRetries = 0;
         sQueueOpen = true;
         sIpqPaneAsked = false;
         sIpqSongAsked = false;
@@ -5127,13 +5480,42 @@ public class LandscapeCore {
         sIpqFinishArmed = false;
         sIpqOpenAt = android.os.SystemClock.uptimeMillis();
         sIpqPrewarmRestored = false;
-        sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null && sPrewarmRvRef.get() != null;
+        // 预热失败不能锁死整个横屏会话：点队列时清掉失败标记，重新异步预热一次。
+        if (sPrewarmFailed) {
+            AmLog.i(TAG, "ipq: reset failed prewarm on open");
+            dropPrewarmFragment();
+            sPrewarmFailed = false;
+        }
+        // Activity 重建后 WeakReference 仍非 null、但 root 已不在新 decor 下；1.2.1 只看
+        // sPrewarmReady 会误判可用，然后 attach 到旧 View 或干脆干等。这里以“是否还挂在
+        // 当前 decor 上”为准，旧的直接丢掉重建。
+        View ipqDecor = a.getWindow().getDecorView();
+        android.widget.FrameLayout preRoot = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
+        View preRv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+        boolean preRootAlive = preRoot != null && ipqDecor != null && attachedTo(preRoot, ipqDecor);
+        boolean preRvAlive = sPrewarmReady && preRv != null && preRoot != null
+                && attachedTo(preRv, preRoot);
+        if ((sPrewarmReady && !preRvAlive) || (sPrewarmRootRef != null && !preRootAlive)) {
+            AmLog.i(TAG, "ipq: stale prewarm on open -> reset rootAlive=" + preRootAlive
+                    + " ready=" + sPrewarmReady);
+            dropPrewarmFragment();
+            sPrewarmFailed = false;
+            preRootAlive = false;
+            preRvAlive = false;
+        }
+        sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null && sPrewarmRvRef.get() != null
+                && preRootAlive;
         sIpqPrewarmWait = false;
-        if (!sIpqPrewarmUsed && !sPrewarmFailed) {
+        if (!sIpqPrewarmUsed) {
             // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
             // AM 左栏保持 SONG 活着，等预热列表长出来再挂进去。
             sIpqPrewarmWait = true;
-            if (sPrewarmRootRef == null) prewarmQueue(a);
+            if (sPrewarmRootRef == null || sPrewarmRootRef.get() == null) {
+                // 绝不能在点击回调里同步建 fragment：慢机上这就是几百毫秒的“卡一下”。
+                ipqDecor.post(new Runnable() {
+                    public void run() { prewarmQueue(a); }
+                });
+            }
             AmLog.i(TAG, "ipq: prewarm pending, will wait");
         }
         if (sIpqPrewarmUsed) AmLog.i(TAG, "ipq: using prewarm queue");
@@ -5166,6 +5548,7 @@ public class LandscapeCore {
         if (dec.getWidth() > 0) sIpqLeft = Math.round(dec.getWidth() * 0.47f);
         // 预热队列已经可用：横屏下点队列按钮就只开我们自己的右栏，
         // 完全不碰 AM 的 SONG/QUEUE pane，不拍快照、不冻屏、不藏左栏。
+        if (sIpqPrewarmUsed) setPrewarmVisible(true);
         if (sIpqPrewarmUsed || sIpqPrewarmWait) {
             AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=" + sIpqPrewarmUsed);
             ipqOpenFast(a, sIpqOpenToken);
@@ -5190,6 +5573,9 @@ public class LandscapeCore {
                 if (sIpqCol == null || sIpqCol.get() != col) return;
                 int n = (rv instanceof android.view.ViewGroup)
                         ? ((android.view.ViewGroup) rv).getChildCount() : 0;
+                // RecyclerView 还没完成第一次 layout 时 childCount 是 0，但 adapter 里
+                // 已经有歌；这时也应该撤占位字，否则会一直停在“载入播放队列…”。
+                if (n <= 0) n = ipqAdapterCount(rv);
                 if (n > 0) {
                     ipqRemovePlaceholder(col);
                     AmLog.i(TAG, "ipq: placeholder removed (rows=" + n + ")");
@@ -5209,9 +5595,34 @@ public class LandscapeCore {
         col.post(task);
     }
 
+    private static int ipqAdapterCount(View rv) {
+        try {
+            Object ad = rv.getClass().getMethod("getAdapter").invoke(rv);
+            if (ad == null) return 0;
+            Object n = ad.getClass().getMethod("getItemCount").invoke(ad);
+            return n instanceof Integer ? (Integer) n : 0;
+        } catch (Throwable ignore) {}
+        return 0;
+    }
+
+    /** 加载失败时不能只把 sIpqOn 置 false 留个空白面板：必须把占位字改成可理解的错误。 */
+    private static void ipqShowQueueError(String msg) {
+        try {
+            android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
+            if (col == null) return;
+            View ph = col.findViewWithTag("ipq_loading");
+            if (ph instanceof android.widget.TextView) {
+                ((android.widget.TextView) ph).setText(msg);
+                ((android.widget.TextView) ph).setClickable(false);
+            }
+            AmLog.i(TAG, "ipq: error shown msg=" + msg);
+        } catch (Throwable ignore) {}
+    }
+
     private static void ipqFinishRestorePrewarm(View dec) {
         if (!sIpqOn || sIpqPrewarmRestored) return;
         sIpqPrewarmRestored = true;
+        setPrewarmVisible(false);
         restoreFloatButtons();
         ipqShowLiveLeft(dec);
         ipqForceArtwork(dec);
@@ -5281,27 +5692,24 @@ public class LandscapeCore {
         if (!ipqEnsurePanel(act)) { sIpqOn = false; return; }
         final android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
         if (col == null) { sIpqOn = false; return; }
+        // 1.2.15：只认我们自己预热出来的队列列表。绝不再 findByIdName 找原生队列，
+        // 也绝不 amppSelectPane("QUEUE")——那会把 AM 的原生 QUEUE pane 召回来，
+        // 关掉侧栏后它就透明地压在播放页上，露“历史记录/继续播放”。
         final View rv = sIpqPrewarmUsed
                 ? (sPrewarmRvRef == null ? null : sPrewarmRvRef.get())
-                : findByIdName(dec, "queue_main_content");
+                : null;
         if (rv == null) {
-            if (sIpqPrewarmUsed) {
-                AmLog.i(TAG, "ipq: prewarm rv lost, close");
-                closeIpq();
+            AmLog.i(TAG, "ipq: prewarm rv not ready, refuse native fallback");
+            if (sPrewarmFailed) {
+                ipqShowQueueError("队列加载失败，请关闭面板后重试");
                 return;
             }
-            if (sIpqTries++ < 8) {
-                AmLog.i(TAG, "ipq: no rv yet try=" + sIpqTries);
-                // 只在很晚的时候补一次 selectPane。每 600ms 重放一次会把 AM 的
-                // pane 转场不断打断重来，超宽屏下转场慢，反而永远建不出队列页。
-                if (sIpqTries == 5) amppSelectPane("QUEUE");
+            if (sIpqTries++ < 60) {
                 dec.postDelayed(new Runnable() {
                     public void run() { ipqAttach(act, token); }
-                }, 600);
+                }, 100L);
             } else {
-                AmLog.i(TAG, "ipq: give up, rv never appeared");
-                logQueueDiag(act, dec);
-                closeIpq();
+                ipqShowQueueError("队列加载失败，请关闭面板后重试");
             }
             return;
         }
@@ -5349,10 +5757,18 @@ public class LandscapeCore {
                     sIpqRvIdx = op.indexOfChild(rv);
                     sIpqRvLp = rv.getLayoutParams();
                     op.removeView(rv);
+                } else if (cur != null) {
+                    // 非 ViewGroup 的 parent 拿不下来，继续 addView 会抛
+                    // “child already has a parent”，然后留下永久载入中。
+                    AmLog.i(TAG, "ipq: rv parent is not ViewGroup " + cur.getClass().getName());
+                    ipqShowQueueError("队列加载失败，请关闭面板后重试");
+                    sIpqOn = false;
+                    return;
                 }
                 rv.setBackgroundColor(0x00000000);
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                if (sIpqPrewarmUsed) setPrewarmVisible(false);
             }
             // 从预热 fragment 里把 RecyclerView 摘出来后，AM 的 RecyclerView 可能还停在
             // 旧的 2772 测量尺寸/空绑定状态；重新挂一次 adapter 强制重绑，避免面板一片空白。
@@ -5380,6 +5796,9 @@ public class LandscapeCore {
             AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight());
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq attach FAILED", t);
+            // 面板已经挂在 DecorView 上了，不能只把 sIpqOn 置 false 就走：
+            // 那样会留下永久“载入播放队列…”的空白面板。
+            ipqShowQueueError("队列加载失败，请关闭面板后重试");
             sIpqOn = false;
         }
     }
@@ -5472,6 +5891,10 @@ public class LandscapeCore {
             gd.setStroke((int) (1f * d), 0x1FFFFFFF);
             ov.setBackground(gd);
             ov.setClipToOutline(true);
+            // 面板是 DecorView 最上层；空白区域也必须吃掉触摸，否则列表没挂上时
+            // 点击会穿透到后面的歌词/播放控件。
+            ov.setClickable(true);
+            ov.setFocusable(true);
             android.widget.FrameLayout.LayoutParams f =
                     new android.widget.FrameLayout.LayoutParams(colW, sh);
             f.leftMargin = left;
@@ -5506,21 +5929,34 @@ public class LandscapeCore {
             clr.setTextColor(accent);
             clr.setTextSize(15f);
             clr.setPadding((int) (10f * d), (int) (10f * d), (int) (10f * d), (int) (10f * d));
+            clr.setOnTouchListener(new View.OnTouchListener() {
+                public boolean onTouch(View v, android.view.MotionEvent e) {
+                    int act = e.getActionMasked();
+                    if (act == android.view.MotionEvent.ACTION_DOWN
+                            || act == android.view.MotionEvent.ACTION_UP) {
+                        int[] loc = new int[2];
+                        v.getLocationOnScreen(loc);
+                        AmLog.i(TAG, "ipq: clear touch act=" + act
+                                + " raw=" + (int) e.getRawX() + "," + (int) e.getRawY()
+                                + " loc=" + loc[0] + "," + loc[1]
+                                + " size=" + v.getWidth() + "x" + v.getHeight()
+                                + " vis=" + v.getVisibility());
+                    }
+                    return false;
+                }
+            });
             clr.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
-                    View cb = sIpqPrewarmUsed && sPrewarmClearRef != null
-                            ? sPrewarmClearRef.get() : null;
-                    if (cb == null) cb = findByIdName(
-                            sActivity == null ? null : sActivity.getWindow().getDecorView(),
-                            "clear_button");
-                    if (cb != null) {
-                        cb.setEnabled(true);
-                        cb.setClickable(true);
-                        boolean ok = cb.performClick();
-                        AmLog.i(TAG, "ipq: clear performClick=" + ok);
-                    } else {
-                        AmLog.i(TAG, "ipq: no clear button");
-                    }
+                    ipqClearQueue(sActivity);
+                }
+            });
+            clr.post(new Runnable() {
+                public void run() {
+                    int[] loc = new int[2];
+                    clr.getLocationOnScreen(loc);
+                    AmLog.i(TAG, "ipq: clear bounds " + loc[0] + "," + loc[1]
+                            + " size=" + clr.getWidth() + "x" + clr.getHeight()
+                            + " shown=" + clr.isShown() + " clickable=" + clr.isClickable());
                 }
             });
             hdr.addView(clr, new android.widget.LinearLayout.LayoutParams(
@@ -5578,6 +6014,33 @@ public class LandscapeCore {
             ov.animate().alpha(1f).setDuration(280L)
                     .setInterpolator(new android.view.animation.LinearInterpolator())
                     .start();
+            // 看门狗：预热/挂载如果卡住，不能让用户无限看“载入播放队列…”。
+            // 3 秒后检查占位字是否还在，并把当前预热状态写进日志。
+            final android.widget.LinearLayout wcol = col;
+            final int panelToken = sIpqOpenToken;
+            dec.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        if (!sIpqOn || sIpqOpenToken != panelToken
+                                || sIpqCol == null || sIpqCol.get() != wcol) return;
+                        View ph = wcol.findViewWithTag("ipq_loading");
+                        if (ph == null) return;
+                        View rv = sIpqPrewarmUsed && sPrewarmRvRef != null
+                                ? sPrewarmRvRef.get() : findByIdName(dec, "queue_main_content");
+                        int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
+                        int items = rv == null ? 0 : ipqAdapterCount(rv);
+                        AmLog.i(TAG, "ipq: watchdog prewarmReady=" + sPrewarmReady
+                                + " used=" + sIpqPrewarmUsed + " rv=" + (rv != null)
+                                + " rows=" + rows + " items=" + items);
+                        if (rv != null && (rows > 0 || items > 0)) {
+                            ipqRemovePlaceholder(wcol);
+                            if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
+                        } else {
+                            ipqShowQueueError("队列加载失败，请关闭面板后重试");
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            }, 3000L);
             AmLog.i(TAG, "ipq: panel shown at " + left + " col=" + colW + "x" + sh);
             return true;
         } catch (Throwable t) {
@@ -5788,6 +6251,35 @@ public class LandscapeCore {
     }
 
 
+    /**
+     * 旋转前把队列浮层直接藏掉：不走 closeIpq 的 280ms 淡出和 pane 切换，
+     * 避免旧窗口带着队列卡片一起被系统抓进转场，也避免新 Activity 首帧还在收队列。
+     * 只清“显示”，不销毁预热；新 decor 上的 resetStaleAfterDecorChange 会按旧逻辑兜底。
+     */
+    private static void ipqPreHideForRotation() {
+        if (!sIpqOn && sIpqOv == null && sIpqCol == null) return;
+        boolean wasOpen = sIpqOn;
+        sIpqOpenToken++;
+        sIpqOn = false;
+        sQueueOpen = false;
+        sIpqClosing = false;
+        setPrewarmVisible(false);
+        try {
+            android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
+            if (ov != null) {
+                ov.animate().cancel();
+                ov.setVisibility(View.GONE);
+            }
+            android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
+            if (col != null && col.getVisibility() != View.GONE) {
+                col.setVisibility(View.GONE);
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: pre-hide for rotation FAILED", t);
+        }
+        AmLog.i(TAG, "ipq: pre-hide for rotation wasOpen=" + wasOpen);
+    }
+
     private static void closeIpq() {
         if (sIpqClosing) return;
         // 让所有还没回来的开队列回调作废，尤其是 open 后立刻点 X 的 PixelCopy 帧。
@@ -5803,6 +6295,13 @@ public class LandscapeCore {
         sIpqOn = false;
         sQueueOpen = false;
         sIpqCloseRevealed = false;
+        // 1.2.19：面板一开就 GONE 的代理热区，必须在“开始收起”的同一帧放回来。
+        // 否则面板滑走后的 0.3–0.5 秒里队列按钮是裸露的，第一下会落到 AM++ 原生按钮上，
+        // 直接 selectPane(QUEUE)，这就是 1.2.15 录屏 2.0s 左侧原生队列的来源。
+        try {
+            ensureTapProxy(sActivity);
+            AmLog.i(TAG, "ipq: close proxy restored early");
+        } catch (Throwable ignore) {}
         // 关队列时不要立刻把真实左栏放出来：AM 还是 QUEUE，放出来会先闪一下队列页。
         // 快照继续盖着，等 closeIpqNow 把 pane 真正切回 SONG 再揭。
         final View dec0 = sActivity == null ? null : sActivity.getWindow().getDecorView();
@@ -5827,8 +6326,11 @@ public class LandscapeCore {
                     closeIpqNow(prewarm, true, closeToken);
                 }
             };
-            // 收回和展开完全对称：面板原地 280ms 线性淡出，封面同步线性滑回中间。
-            ov.animate().alpha(0f)
+            // 1.2.17：关闭不能整块 alpha 淡出。面板半透明的那 280ms 里，下面已经展开的
+            // 歌词会透上来，和队列行叠成两层字。改成整块不透明地向右滑出，滑完再拆。
+            ov.setAlpha(1f);
+            ov.setTranslationX(0f);
+            ov.animate().translationX(ov.getWidth())
                     .setDuration(280L)
                     .setInterpolator(new android.view.animation.LinearInterpolator())
                     .withEndAction(finish).start();
@@ -5865,6 +6367,7 @@ public class LandscapeCore {
             if (ov != null && ov.getParent() instanceof ViewGroup) {
                 ((ViewGroup) ov.getParent()).removeView(ov);
             }
+            setPrewarmVisible(false);
             View qr = sIpqQRootRef == null ? null : sIpqQRootRef.get();
             // 退出时不要把 AM 的队列 sheet 放回左栏（那会蓋住播放页，露出"继续播放"小卡）
             if (qr != null) qr.setVisibility(View.INVISIBLE);
@@ -5878,7 +6381,12 @@ public class LandscapeCore {
                 panel.setClipToPadding(sIpqPanelClipTP);
             }
             // ipqDropFreeze 只在确认 SONG 后做；这里先保留快照，避免露出 QUEUE 左栏。
+            // 1.2.19：不只是把队列根 INVISIBLE，还要把原生队列 fragment 的 view 也 GONE。
+            // 1.2.15 录屏里 2.0s 左侧“继续播放”就是它晚一拍又露出来。
+            ipqHideQueueFragment(sActivity);
+            ipqHideQueueRoot(decNow);
             restoreFloatButtons();
+            ensureTapProxy(sActivity);
             AmLog.i(TAG, "ipq: closed");
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq close FAILED", t);
@@ -5997,6 +6505,10 @@ public class LandscapeCore {
             return ok;
         }
         boolean applied = amppApplyLyricsPresentation();
+        // 已经是 SONG 也可能有 queue fragment 没退干净（AM 的 pane 状态和 fragment 生命周期不同步）。
+        // 每次确认 SONG 都顺手把队列 fragment / 队列根压回 GONE，尤其是 close 的 +300/+900 两拍。
+        ipqHideQueueFragment(sActivity);
+        ipqHideQueueRoot(sActivity == null ? null : sActivity.getWindow().getDecorView());
         AmLog.i(TAG, "ipq: ensure SONG(" + why + ") pane=SONG apply=" + applied);
         return applied;
     }
@@ -6011,6 +6523,13 @@ public class LandscapeCore {
     }
 
     private static int sLastCfgSig;
+    /** 旋转后前几百毫秒只做轻量方向校验，别和 AM 的 relaunch/layout 抢主线程。 */
+    private static int sLastTickOrientation = -1;
+    private static long sOrientationChangedAtMs;
+    private static int sSpacingSig;
+    private static long sLastQueueStyleAtMs;
+    private static float sLastBottomShift = Float.MIN_VALUE;
+    private static java.lang.ref.WeakReference<View> sRightQueueRef;
 
     private static void logCfgOnce(Activity activity) {
         try {
@@ -6041,6 +6560,18 @@ public class LandscapeCore {
         }
         logCfgOnce(activity);
         ensureDebugReceiver();
+        long nowMs = SystemClock.uptimeMillis();
+        int nowOrientation = activity.getResources().getConfiguration().orientation;
+        if (nowOrientation != sLastTickOrientation) {
+            sLastTickOrientation = nowOrientation;
+            sOrientationChangedAtMs = nowMs;
+            sSpacingSig = 0;
+            sRightQueueRef = null;
+            sLastQueueStyleAtMs = 0L;
+            sLastBottomShift = Float.MIN_VALUE;
+        }
+        boolean settling = sOrientationChangedAtMs > 0
+                && nowMs - sOrientationChangedAtMs < 300L;
         int readState = readState(findBehavior(activity));
         if (readState != sLastLoggedState) {
             AmLog.i(TAG, "state=" + readState + " want=" + sWant + " mode=" + mode());
@@ -6049,8 +6580,8 @@ public class LandscapeCore {
         if (readState < 0) {
             return;
         }
-        long nowMs = SystemClock.uptimeMillis();
-        if (mode() && readState == SHEET_EXPANDED && nowMs - sArtPatrolAt > 700) {
+        if (!settling && mode() && readState == SHEET_EXPANDED
+                && nowMs - sArtPatrolAt > 900) {
             sArtPatrolAt = nowMs;
             ipqPatrolArtwork(activity);
         }
@@ -6241,17 +6772,481 @@ public class LandscapeCore {
         scheduleLeave(st);
     }
 
-    private static void setLandscape(final Activity a) {
+    /** 1.2.23：旋转前把旧播放页截图铺满当前窗口，盖住三点菜单和旧背景。
+     *  只画播放页宿主，不抓 sheet；等一帧让系统拿到干净 snapshot 后再转方向。 */
+    private static boolean showOldFrameFreeze(Activity a) {
+        android.graphics.Bitmap bmp = sRotationSnapshot;
+        if (bmp == null || bmp.isRecycled() || a == null) return false;
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (!(decor instanceof ViewGroup)) return false;
+            android.widget.FrameLayout ov = new android.widget.FrameLayout(a);
+            ov.setBackgroundColor(0xFF000000);
+            ov.setClickable(false);
+            ov.setFocusable(false);
+            android.widget.ImageView iv = new android.widget.ImageView(a);
+            iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+            iv.setImageBitmap(bmp);
+            iv.setClickable(false);
+            ov.addView(iv, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            ((ViewGroup) decor).addView(ov, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            sOldFreezeRef = new java.lang.ref.WeakReference<View>(ov);
+            ov.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        ViewParent p = ov.getParent();
+                        if (p instanceof ViewGroup) ((ViewGroup) p).removeView(ov);
+                    } catch (Throwable ignored) {}
+                }
+            }, 2200L);
+            AmLog.i(TAG, "old frame freeze " + bmp.getWidth() + "x" + bmp.getHeight());
+            return true;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "old frame freeze FAILED", t);
+            return false;
+        }
+    }
+
+    /** 1.2.9：旋转前把旧窗口画到一张半分辨率位图，供新 Activity 首帧遮灰。 */
+    private static void captureRotationSnapshot(final Activity a) {
+        if (a == null) return;
+        View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        if (decor == null) return;
+        // 只画播放页宿主，不要把三点菜单/底部 sheet 一起抓进快照；菜单会是一个明显的鬼影。
+        View source = findByIdName(decor, "player_fragments_host");
+        if (source == null || source.getWidth() <= 1 || source.getHeight() <= 1
+                || source.getVisibility() != View.VISIBLE) {
+            source = decor;
+        }
+        int w = source.getWidth();
+        int h = source.getHeight();
+        if (w <= 0 || h <= 0) {
+            w = a.getResources().getDisplayMetrics().widthPixels;
+            h = a.getResources().getDisplayMetrics().heightPixels;
+            source = decor;
+        }
+        if (w <= 1 || h <= 1) return;
+        int bw = Math.max(1, w / 2);
+        int bh = Math.max(1, h / 2);
+        try {
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                    bw, bh, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+            canvas.scale(bw / (float) w, bh / (float) h);
+            source.draw(canvas);
+            // 如果上一轮的遮罩还挂在某个旧窗口上，先摘掉再回收旧 bitmap，避免它继续画已回收的位图。
+            View oldOverlay = sRotationOverlayRef.get();
+            if (oldOverlay != null && oldOverlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) oldOverlay.getParent()).removeView(oldOverlay);
+            }
+            sRotationOverlayRef = new WeakReference<>(null);
+            android.graphics.Bitmap old = sRotationSnapshot;
+            sRotationSnapshot = bmp;
+            sRotationSnapshotAtMs = SystemClock.uptimeMillis();
+            sRotationSnapshotAttachAtMs = 0L;
+            if (old != null && old != bmp && !old.isRecycled()) old.recycle();
+            AmLog.i(TAG, "rotation snapshot captured " + bw + "x" + bh + " src=" + w + "x" + h);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "rotation snapshot FAILED", t);
+        }
+    }
+
+    /** 新 Activity 首帧加一层旧窗口快照；900ms 后淡出，让 AM 自己的横屏首帧接上。 */
+    private static void maybeAttachRotationSnapshot(final Activity a) {
+        if (!ROTATION_SNAPSHOT_ENABLED) return;
+        if (a == null || !sWant) return;
+        final android.graphics.Bitmap bmp = sRotationSnapshot;
+        if (bmp == null || bmp.isRecycled()) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - sRotationSnapshotAtMs > 4000L) {
+            clearRotationSnapshot();
+            return;
+        }
+        View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        if (decor == null) return;
+        if (!decor.isAttachedToWindow()) {
+            if (sRotationSnapshotAttachAtMs == 0L) sRotationSnapshotAttachAtMs = now;
+            if (now - sRotationSnapshotAttachAtMs < 1200L) {
+                decor.postDelayed(new Runnable() {
+                    public void run() { maybeAttachRotationSnapshot(a); }
+                }, 50L);
+            }
+            return;
+        }
+        // 关键：onCreate 时窗口可能还是竖屏尺寸，直接加会把快照变成屏幕中间的一条横条。
+        // 必须等 decor 真正变成横屏尺寸（宽 > 高）再挂遮罩；没转完就 50ms 后再试。
+        if (decor.getWidth() <= 1 || decor.getHeight() <= 1
+                || decor.getWidth() <= decor.getHeight()) {
+            if (sRotationSnapshotAttachAtMs == 0L) sRotationSnapshotAttachAtMs = now;
+            if (now - sRotationSnapshotAttachAtMs < 1200L) {
+                decor.postDelayed(new Runnable() {
+                    public void run() { maybeAttachRotationSnapshot(a); }
+                }, 50L);
+            } else {
+                AmLog.i(TAG, "rotation snapshot attach timeout decor="
+                        + decor.getWidth() + "x" + decor.getHeight());
+            }
+            return;
+        }
+        View old = sRotationOverlayRef.get();
+        if (old != null && old.getParent() != null) return;
+        int sw = decor.getWidth();
+        int sh = decor.getHeight();
+        final android.widget.FrameLayout overlay = new android.widget.FrameLayout(a);
+        overlay.setClickable(false);
+        overlay.setFocusable(false);
+        overlay.setBackgroundColor(0xFF000000);
+        android.widget.ImageView iv = new android.widget.ImageView(a);
+        iv.setImageBitmap(bmp);
+        iv.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
+        iv.setClickable(false);
+        // 竖屏快照旋转 90° 后正好铺满横屏窗口；比拉伸/裁切更接近系统旋转转场。
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                sh, sw, android.view.Gravity.CENTER);
+        iv.setLayoutParams(lp);
+        iv.setRotation(90f);
+        overlay.addView(iv);
+        if (!(decor instanceof ViewGroup)) return;
+        ((ViewGroup) decor).addView(overlay, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        sRotationOverlayRef = new WeakReference<View>(overlay);
+        sRotationSnapshotAttachAtMs = 0L;
+        AmLog.i(TAG, "rotation snapshot overlay added " + sw + "x" + sh);
+        final long overlayAttachedAt = SystemClock.uptimeMillis();
+        overlay.postDelayed(new Runnable() {
+            public void run() {
+                if (overlay.getParent() == null) return;
+                long age = SystemClock.uptimeMillis() - overlayAttachedAt;
+                // 1.2.24：原来固定 900ms 淡出，AM 的灰壳还没结束就把灰露出来了。
+                // 现在最多等 2.6s，播放页/封面真的就绪后再淡出。
+                if (age < 2600L && (age < 600L || !rotationCoverReady(a))) {
+                    overlay.postDelayed(this, 100L);
+                    return;
+                }
+                overlay.animate().alpha(0f).setDuration(240L).withEndAction(new Runnable() {
+                    public void run() {
+                        try {
+                            ViewParent parent = overlay.getParent();
+                            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(overlay);
+                        } catch (Throwable ignored) {
+                        }
+                        if (sRotationOverlayRef.get() == overlay) sRotationOverlayRef = new WeakReference<>(null);
+                        if (sRotationSnapshot == bmp) clearRotationSnapshot();
+                    }
+                }).start();
+            }
+        }, 300L);
+    }
+
+    /** 1.2.25：转之前先在旧 Activity 上铺纯黑，让系统 old-window snapshot 和卡片都是黑的。 */
+    private static boolean showOldBlackCurtain(final Activity a) {
+        if (a == null || a.isFinishing()) return false;
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (!(decor instanceof ViewGroup)) return false;
+            View old = sOldBlackCurtainRef.get();
+            if (old != null && old.getParent() == decor) return true;
+            android.widget.FrameLayout curtain = new android.widget.FrameLayout(a);
+            curtain.setBackgroundColor(0xFF000000);
+            curtain.setClickable(true);
+            curtain.setFocusable(false);
+            ((ViewGroup) decor).addView(curtain, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            sOldBlackCurtainRef = new WeakReference<View>(curtain);
+            AmLog.i(TAG, "old black curtain added " + decor.getWidth() + "x" + decor.getHeight());
+            return true;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "old black curtain FAILED", t);
+            return false;
+        }
+    }
+
+    private static void clearRotationSnapshot() {
+        View oldCurtain = sOldBlackCurtainRef.get();
+        if (oldCurtain != null && oldCurtain.getParent() instanceof ViewGroup) {
+            ((ViewGroup) oldCurtain.getParent()).removeView(oldCurtain);
+        }
+        sOldBlackCurtainRef = new WeakReference<>(null);
+        View oldFreeze = sOldFreezeRef.get();
+        if (oldFreeze != null && oldFreeze.getParent() instanceof ViewGroup) {
+            ((ViewGroup) oldFreeze.getParent()).removeView(oldFreeze);
+        }
+        sOldFreezeRef = new WeakReference<>(null);
+        View oldOverlay = sRotationOverlayRef.get();
+        if (oldOverlay != null && oldOverlay.getParent() instanceof ViewGroup) {
+            ((ViewGroup) oldOverlay.getParent()).removeView(oldOverlay);
+        }
+        sRotationOverlayRef = new WeakReference<>(null);
+        android.graphics.Bitmap bmp = sRotationSnapshot;
+        sRotationSnapshot = null;
+        sRotationSnapshotAtMs = 0L;
+        sRotationSnapshotAttachAtMs = 0L;
+        if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+    }
+
+    /** 1.2.24：让 WindowManager 用 JUMPCUT 处理这次方向变化，跳过 MIUI 的卡片缩小动画。
+     *  rotationAnimation 是 WindowManager.LayoutParams 的 hidden/public 字段，反射设置最稳。 */
+    private static void setRotationAnimationJumpcut(Activity a) {
         if (a == null) return;
         try {
-            sRestoring = true;
-            try {
-                a.setRequestedOrientation(LANDSCAPE);
-            } finally {
-                sRestoring = false;
-            }
+            android.view.WindowManager.LayoutParams lp = a.getWindow().getAttributes();
+            Field f = lp.getClass().getField("rotationAnimation");
+            f.setInt(lp, 0); // ROTATION_ANIMATION_JUMPCUT
+            a.getWindow().setAttributes(lp);
+            AmLog.i(TAG, "rotationAnimation -> JUMPCUT");
         } catch (Throwable t) {
-            AmLog.e(TAG, "setLandscape FAILED", t);
+            AmLog.e(TAG, "rotationAnimation JUMPCUT FAILED", t);
+        }
+    }
+
+    /** 把自己刚抓的竖屏旧帧旋成横屏尺寸，给新 Activity 当 window background。
+     *  位图只用于 1 秒左右的灰壳阶段，之后会被 AM 自己画的内容盖住；不参与点击。 */
+    private static android.graphics.Bitmap rotationWindowBackground(Activity a) {
+        android.graphics.Bitmap src = sRotationSnapshot;
+        if (src == null || src.isRecycled()) return null;
+        try {
+            int rotation;
+            try {
+                rotation = a.getWindowManager().getDefaultDisplay().getRotation();
+            } catch (Throwable t) {
+                rotation = 0;
+            }
+            android.content.res.Configuration cfg = a.getResources().getConfiguration();
+            if (rotation == 0 && cfg.orientation
+                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+                rotation = 1;
+            }
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            if (rotation == 1) m.postRotate(90f);
+            else if (rotation == 2) m.postRotate(180f);
+            else if (rotation == 3) m.postRotate(270f);
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
+                    src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+            if (out == src) {
+                // 旋转角度为 0 时 createBitmap 可能直接返回 src；窗口背景会持有它，
+                // 后面 clearRotationSnapshot recycle 就会变成 recycled bitmap。
+                out = src.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+            }
+            return out;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "rotation background FAILED", t);
+            return null;
+        }
+    }
+
+    /** 1.2.12：只取当前封面主色，不抓旧窗口。新 Activity 先铺一层同色背景，等播放页/封面就绪后淡出。 */
+    private static void captureRotationCoverColor(final Activity a) {
+        if (a == null) return;
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor == null) return;
+            View v = findByIdName(decor, "artwork_image");
+            if (!(v instanceof android.widget.ImageView)) {
+                v = findByIdName(decor, "fullplayerSongImage");
+            }
+            android.graphics.Bitmap bmp = null;
+            if (v instanceof android.widget.ImageView) {
+                bmp = ipqBitmapOf(((android.widget.ImageView) v).getDrawable());
+            }
+            if (bmp == null && sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) {
+                bmp = sIpqCoverBmp;
+            }
+            if (bmp != null && !bmp.isRecycled()) {
+                sRotationCoverColor = coverAverageColor(bmp);
+                // 1.2.13：把当前封面复制一份，新 Activity 的 artwork 空窗可以直接补，不等 AM 重新加载。
+                try {
+                    android.graphics.Bitmap copy = bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                    if (copy != null) {
+                        if (sIpqCoverBmp != null && sIpqCoverBmp != copy && !sIpqCoverBmp.isRecycled()) {
+                            sIpqCoverBmp.recycle();
+                        }
+                        sIpqCoverBmp = copy;
+                        sIpqCoverKey = null;
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                sRotationCoverColor = 0xFF1B1B1D;
+            }
+            sRotationCoverArmed = true;
+            sRotationCoverAtMs = SystemClock.uptimeMillis();
+            AmLog.i(TAG, "rotation cover color=#" + Integer.toHexString(sRotationCoverColor)
+                    + " src=" + (bmp == null ? "fallback" : bmp.getWidth() + "x" + bmp.getHeight()));
+        } catch (Throwable t) {
+            sRotationCoverColor = 0xFF1B1B1D;
+            sRotationCoverArmed = true;
+            sRotationCoverAtMs = SystemClock.uptimeMillis();
+            AmLog.e(TAG, "rotation cover color FAILED", t);
+        }
+    }
+
+    private static int coverAverageColor(android.graphics.Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) return 0xFF1B1B1D;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w < 2 || h < 2) return 0xFF1B1B1D;
+        int step = Math.max(1, Math.min(w, h) / 12);
+        long r = 0, g = 0, b = 0;
+        int n = 0;
+        for (int y = step / 2; y < h; y += step) {
+            for (int x = step / 2; x < w; x += step) {
+                int c = bmp.getPixel(x, y);
+                if (((c >>> 24) & 0xFF) < 16) continue;
+                r += (c >> 16) & 0xFF;
+                g += (c >> 8) & 0xFF;
+                b += c & 0xFF;
+                n++;
+            }
+        }
+        if (n == 0) return 0xFF1B1B1D;
+        float[] hsv = new float[3];
+        android.graphics.Color.colorToHSV(android.graphics.Color.rgb(
+                (int) (r / n), (int) (g / n), (int) (b / n)), hsv);
+        hsv[1] = Math.min(hsv[1], 0.55f);
+        hsv[2] = Math.max(0.16f, Math.min(0.42f, hsv[2] * 0.65f));
+        return android.graphics.Color.HSVToColor(hsv);
+    }
+
+    private static int coverDarken(int color, float factor) {
+        int r = Math.round(((color >> 16) & 0xFF) * factor);
+        int g = Math.round(((color >> 8) & 0xFF) * factor);
+        int b = Math.round((color & 0xFF) * factor);
+        return android.graphics.Color.argb(255, Math.min(255, r), Math.min(255, g), Math.min(255, b));
+    }
+
+    private static void maybeAttachRotationCover(final Activity a) {
+        if (!sRotationCoverArmed || a == null || !sWant) return;
+        if (a.isFinishing()) return;
+        if (SystemClock.uptimeMillis() - sRotationCoverAtMs > 8000L) {
+            clearRotationCover();
+            return;
+        }
+        View old = sRotationCoverOverlayRef.get();
+        if (old != null && old.getParent() != null) return;
+        final View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        if (decor == null) return;
+        // 1.2.26：onCreate.after 里 decor 往往还没 attach，但这时 content 已经 set 完。
+        // 直接 addView 即可，MATCH_PARENT 会在第一次 layout 时铺满；不要等 attach，
+        // 否则 AM 会先画一帧主页/灰壳，黑幕晚 200~300ms 才盖上。
+        if (!(decor instanceof ViewGroup)) return;
+        final android.widget.FrameLayout overlay = new android.widget.FrameLayout(a);
+        // 1.2.25：不再用封面渐变色，纯黑。黑屏比“旧帧/灰壳/桌面小卡片”干净。
+        overlay.setBackgroundColor(0xFF000000);
+        overlay.setClickable(true);
+        overlay.setFocusable(false);
+        ((ViewGroup) decor).addView(overlay, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        sRotationCoverOverlayRef = new WeakReference<View>(overlay);
+        AmLog.i(TAG, "black curtain added " + decor.getWidth() + "x" + decor.getHeight());
+        final long attachedAt = SystemClock.uptimeMillis();
+        overlay.postDelayed(new Runnable() {
+            public void run() {
+                if (overlay.getParent() == null) return;
+                long age = SystemClock.uptimeMillis() - attachedAt;
+                // 1.2.25：黑幕一直盖到播放页/封面真就绪，最多 6s；不再 1.2s 就撤。
+                if (age < 6000L && (age < 500L || !rotationCoverReady(a))) {
+                    overlay.postDelayed(this, 100L);
+                    return;
+                }
+                overlay.animate().alpha(0f).setDuration(220L).withEndAction(new Runnable() {
+                    public void run() {
+                        try {
+                            ViewParent parent = overlay.getParent();
+                            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(overlay);
+                        } catch (Throwable ignored) {
+                        }
+                        if (sRotationCoverOverlayRef.get() == overlay) {
+                            sRotationCoverOverlayRef = new WeakReference<>(null);
+                        }
+                        sRotationCoverArmed = false;
+                    }
+                }).start();
+            }
+        }, 300L);
+    }
+
+    /** 黑幕撤掉的时机：只要全屏播放页真的已经显示出来，不要求封面/歌词/队列全部加载完。
+     *  1.2.27：之前等 SHEET_EXPANDED + artwork drawable，会把黑幕拖到 6~7 秒；
+     *  实际播放页在 4 秒左右就已经可见，黑色方块背景也已经没了。 */
+    private static boolean rotationCoverReady(final Activity a) {
+        try {
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor == null) return false;
+            View host = findByIdName(decor, "player_fragments_host");
+            if (host == null || !host.isShown()
+                    || host.getWidth() < 10 || host.getHeight() < 10) return false;
+            View player = findByIdName(decor, "player_container");
+            if (player == null || player.getVisibility() != View.VISIBLE || !player.isShown()) {
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void clearRotationCover() {
+        View old = sRotationCoverOverlayRef.get();
+        if (old != null && old.getParent() instanceof ViewGroup) {
+            ((ViewGroup) old.getParent()).removeView(old);
+        }
+        sRotationCoverOverlayRef = new WeakReference<>(null);
+        sRotationCoverArmed = false;
+        sRotationCoverAtMs = 0L;
+    }
+
+    private static void setLandscape(final Activity a) {
+        if (a == null) return;
+        boolean firstLandscape = !sAppliedLandscape;
+        // 队列开着时先把浮层藏掉再转：旧窗口的队列卡片不参与系统转场，新窗口也少一层要收拾的视图。
+        ipqPreHideForRotation();
+        // 1.2.23：转之前先把三点菜单关掉。菜单窗口跟着 Activity 一起转时，
+        // 系统会多等一轮窗口动画，实测会把整段转场拖到 2s 左右。
+        dismissActionSheet(a, null);
+        // 1.2.25：先把旧窗口铺成纯黑，并多等 300ms 让 ActionSheet 真正关掉。
+        // MIUI 把旧窗口缩成卡片时，卡片里是黑的，不再是菜单/播放页。
+        final boolean curtainAdded = firstLandscape && showOldBlackCurtain(a);
+        if (firstLandscape) {
+            // 保留封面复制，供新窗口 artwork 空窗补图；不再抓旧窗口快照。
+            captureRotationCoverColor(a);
+        }
+        setRotationAnimationJumpcut(a);
+        final Runnable apply = new Runnable() {
+            public void run() {
+                try {
+                    if (!sWant || a.isFinishing()) return;
+                    sRestoring = true;
+                    try {
+                        a.setRequestedOrientation(LANDSCAPE);
+                    } finally {
+                        sRestoring = false;
+                    }
+                } catch (Throwable t) {
+                    AmLog.e(TAG, "setLandscape FAILED", t);
+                }
+            }
+        };
+        final View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        if (curtainAdded && decor != null) {
+            // 300ms 关菜单，再等两帧让黑幕真的合成进旧窗口，最后才转。
+            decor.postDelayed(new Runnable() {
+                public void run() {
+                    decor.postOnAnimation(new Runnable() {
+                        public void run() {
+                            decor.postOnAnimation(apply);
+                        }
+                    });
+                }
+            }, 300L);
+        } else {
+            apply.run();
         }
         sAppliedLandscape = true;
         sLandscapeAtMs = SystemClock.uptimeMillis();
@@ -6262,7 +7257,7 @@ public class LandscapeCore {
         AmLog.i(TAG, "landscape applied");
         // 刚旋转完 AM 的 sheet 可能停在 alpha 中间值（竖屏队列→横屏时特别明显），补几轮不透明
         final Activity fa = a;
-        long[] ds = new long[]{350, 900, 1600};
+        long[] ds = new long[]{350, 900};
         for (int i = 0; i < ds.length; i++) {
             sHandler.postDelayed(new Runnable() {
                 public void run() { forceSheetOpaque(fa.getWindow().getDecorView()); }
@@ -6283,6 +7278,8 @@ public class LandscapeCore {
                 sRestoring = false;
             }
             sAppliedLandscape = false;
+            clearRotationSnapshot();
+            clearRotationCover();
             if (!sIpqOn) dropPrewarmFragment();
             sPrewarmFailed = false;
         } catch (Throwable t) {
@@ -6416,6 +7413,44 @@ public class LandscapeCore {
         });
     }
 
+    /** 1.2.13：不只依赖传进来的 obj，遍历 support/native FragmentManager 把 ActionSheet 真正关掉。 */
+    private static void dismissActionSheet(Activity a, Object obj) {
+        if (obj != null) {
+            try {
+                obj.getClass().getMethod("dismiss", new Class[0]).invoke(obj, new Object[0]);
+            } catch (Throwable ignored) {
+            }
+            try {
+                obj.getClass().getMethod("dismissAllowingStateLoss", new Class[0]).invoke(obj, new Object[0]);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (a == null) return;
+        String[] fms = {"getSupportFragmentManager", "getFragmentManager"};
+        for (String name : fms) {
+            try {
+                Object fm = a.getClass().getMethod(name, new Class[0]).invoke(a, new Object[0]);
+                java.util.List<?> fs = (java.util.List<?>) fm.getClass().getMethod("getFragments", new Class[0]).invoke(fm, new Object[0]);
+                if (fs == null) continue;
+                for (Object f : fs) {
+                    if (f == null) continue;
+                    String cn = f.getClass().getName();
+                    if (!cn.equals(SHEET_CLASS) && !cn.endsWith("ActionSheetDialogFragment")) continue;
+                    try {
+                        f.getClass().getMethod("dismissAllowingStateLoss", new Class[0]).invoke(f, new Object[0]);
+                    } catch (Throwable ignored) {
+                        try {
+                            f.getClass().getMethod("dismiss", new Class[0]).invoke(f, new Object[0]);
+                        } catch (Throwable ignored2) {
+                        }
+                    }
+                    AmLog.i(TAG, "dismiss action sheet " + cn);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /* JADX INFO: Access modifiers changed from: private */
     public static void toggle(Object obj, Context context) {
         boolean mode = mode();
@@ -6424,17 +7459,29 @@ public class LandscapeCore {
         if (activityOf == null) {
             activityOf = activityOf2(context);
         }
+        if (activityOf != null && !mode) {
+            sArmed = true;
+            sOutStreak = 0;
+            sWant = true;
+            sHoldUntilMs = SystemClock.uptimeMillis() + 8000L;
+            // 1.2.13：先真正关掉 ActionSheet，只留 50ms 让窗口移除，再转屏；比 1.2.12 少等 140ms。
+            dismissActionSheet(activityOf, obj);
+            resetRow();
+            final Activity target = activityOf;
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        if (target != null && !target.isFinishing()) setLandscape(target);
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "delayed setLandscape FAILED", t);
+                    }
+                }
+            }, 50L);
+            return;
+        }
         if (activityOf != null) {
-            if (!mode) {
-                sArmed = true;
-                sOutStreak = 0;
-                sWant = true;
-                sHoldUntilMs = SystemClock.uptimeMillis() + 8000L;
-                setLandscape(activityOf);
-            } else {
-                sWant = false;
-                forcePortrait(activityOf);
-            }
+            sWant = false;
+            forcePortrait(activityOf);
         }
         if (obj != null) {
             try {

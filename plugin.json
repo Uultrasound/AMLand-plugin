@@ -4,8 +4,8 @@
   "id": "io.github.uultrasound.amland",
   "name": "AMLand 横屏",
   "author": "Uultrasound",
-  "versionName": "1.2.0",
-  "versionCode": 1200,
+  "versionName": "1.3.0",
+  "versionCode": 1300,
   "entryClass": "io.github.uultrasound.amland.plugin.LandscapePlugin",
   "minAndroidApi": 26,
   "description": "把 AMLand 的播放页横屏开关搬进 AM++ 插件：竖屏播放页三点菜单里注入「横屏模式」，点开切横屏，离开播放页自动竖屏；横屏队列页按 iPad 双栏摆放（左栏播放页、右栏队列）。"
