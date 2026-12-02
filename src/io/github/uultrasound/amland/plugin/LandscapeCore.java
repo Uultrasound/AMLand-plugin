@@ -43,6 +43,8 @@ public class LandscapeCore {
     private static final long PREWARM_AFTER_LANDSCAPE_MS = 2800L;
     /** 1.2.11：旧窗口快照在 AM 的 relaunch/方向时序下会变成横条或抓到旧主页，先关闭。 */
     private static final boolean ROTATION_SNAPSHOT_ENABLED = false;
+    /** 1.3.1：回竖屏没有 ActionSheet 要关，黑幕合成等待比进横屏短；仅这一处提速。 */
+    private static final long PORTRAIT_CURTAIN_COMPOSITE_MS = 120L;
     private static final String TARGET_PKG = "com.apple.android.music";
     private static Activity sActivity;
     private static Context sAppCtx;
@@ -68,6 +70,8 @@ public class LandscapeCore {
     private static boolean sRotationCoverArmed;
     private static long sRotationCoverAtMs;
     private static WeakReference<View> sRotationCoverOverlayRef = new WeakReference<>(null);
+    /** 1.3.1：横屏回竖屏复用同一套纯黑幕；sWant 此时已经是 false，需要单独记住。 */
+    private static boolean sReturnTransition;
     private static long sRotationSnapshotAtMs;
     private static long sRotationSnapshotAttachAtMs;
     private static WeakReference<View> sRotationOverlayRef = new WeakReference<>(null);
@@ -145,7 +149,7 @@ public class LandscapeCore {
                     protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         Activity activity = (Activity) methodHookParam.thisObject;
                         if (activity == null || !LandscapeCore.sRotationCoverArmed
-                                || !LandscapeCore.sWant) return;
+                                || (!LandscapeCore.sWant && !LandscapeCore.sReturnTransition)) return;
                         LandscapeCore.setRotationAnimationJumpcut(activity);
                         try {
                             // 1.2.25：新窗口第一帧直接纯黑，不再贴旧帧；黑屏等播放页加载好再撤。
@@ -6987,6 +6991,7 @@ public class LandscapeCore {
         sRotationSnapshot = null;
         sRotationSnapshotAtMs = 0L;
         sRotationSnapshotAttachAtMs = 0L;
+        sReturnTransition = false;
         if (bmp != null && !bmp.isRecycled()) bmp.recycle();
     }
 
@@ -7121,15 +7126,32 @@ public class LandscapeCore {
     }
 
     private static void maybeAttachRotationCover(final Activity a) {
-        if (!sRotationCoverArmed || a == null || !sWant) return;
+        if (!sRotationCoverArmed || a == null
+                || (!sWant && !sReturnTransition)) return;
         if (a.isFinishing()) return;
         if (SystemClock.uptimeMillis() - sRotationCoverAtMs > 8000L) {
             clearRotationCover();
             return;
         }
+        final View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+        if (decor != null && decor.getWidth() > 1 && decor.getHeight() > 1) {
+            boolean wantLandscape = !sReturnTransition;
+            boolean dimsReady = wantLandscape
+                    ? decor.getWidth() > decor.getHeight()
+                    : decor.getHeight() > decor.getWidth();
+            if (!dimsReady) {
+                // 只把黑幕挂到目标方向的新窗口，避免挂到 setRequestedOrientation 后
+                // 还没退场的旧 Activity 上，导致新窗口反而没有黑幕。
+                decor.postDelayed(new Runnable() {
+                    public void run() {
+                        maybeAttachRotationCover(a);
+                    }
+                }, 50L);
+                return;
+            }
+        }
         View old = sRotationCoverOverlayRef.get();
         if (old != null && old.getParent() != null) return;
-        final View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
         if (decor == null) return;
         // 1.2.26：onCreate.after 里 decor 往往还没 attach，但这时 content 已经 set 完。
         // 直接 addView 即可，MATCH_PARENT 会在第一次 layout 时铺满；不要等 attach，
@@ -7151,7 +7173,9 @@ public class LandscapeCore {
                 if (overlay.getParent() == null) return;
                 long age = SystemClock.uptimeMillis() - attachedAt;
                 // 1.2.25：黑幕一直盖到播放页/封面真就绪，最多 6s；不再 1.2s 就撤。
-                if (age < 6000L && (age < 500L || !rotationCoverReady(a))) {
+                // 1.3.1：回竖屏是补丁路径，最多只压 2.5s，避免又出现长时间黑屏。
+                long maxHold = sReturnTransition ? 2500L : 6000L;
+                if (age < maxHold && (age < 500L || !rotationCoverReady(a))) {
                     overlay.postDelayed(this, 100L);
                     return;
                 }
@@ -7166,6 +7190,7 @@ public class LandscapeCore {
                             sRotationCoverOverlayRef = new WeakReference<>(null);
                         }
                         sRotationCoverArmed = false;
+                        sReturnTransition = false;
                     }
                 }).start();
             }
@@ -7200,10 +7225,12 @@ public class LandscapeCore {
         sRotationCoverOverlayRef = new WeakReference<>(null);
         sRotationCoverArmed = false;
         sRotationCoverAtMs = 0L;
+        sReturnTransition = false;
     }
 
     private static void setLandscape(final Activity a) {
         if (a == null) return;
+        sReturnTransition = false;
         boolean firstLandscape = !sAppliedLandscape;
         // 队列开着时先把浮层藏掉再转：旧窗口的队列卡片不参与系统转场，新窗口也少一层要收拾的视图。
         ipqPreHideForRotation();
@@ -7268,22 +7295,76 @@ public class LandscapeCore {
     public static void forcePortrait(final Activity a) {
         AmLog.i(TAG, "forcePortrait\n" + AmLog.stack(10));
         if (a == null) return;
+        final boolean fromLandscape;
+        final boolean curtainAdded;
+        final View decor;
         try {
             AmLog.i(TAG, "forcePortrait -> req=" + a.getRequestedOrientation()
                     + " orientation=" + a.getResources().getConfiguration().orientation);
-            sRestoring = true;
-            try {
-                a.setRequestedOrientation(PORTRAIT);
-            } finally {
-                sRestoring = false;
+            decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            int dw = decor == null ? 0 : decor.getWidth();
+            int dh = decor == null ? 0 : decor.getHeight();
+            fromLandscape = sAppliedLandscape && sInFg && !a.isFinishing()
+                    && (dw > dh || a.getResources().getConfiguration().orientation
+                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE);
+            if (fromLandscape) {
+                // 1.3.1：沿用竖屏转横屏的黑幕路径：旧窗口先铺黑、抓封面主色，
+                // 再等 120ms + 两帧让黑幕进 old-window snapshot，最后才请求竖屏。
+                sReturnTransition = true;
+                curtainAdded = showOldBlackCurtain(a);
+                captureRotationCoverColor(a);
+                sRotationCoverArmed = true;
+                sRotationCoverAtMs = SystemClock.uptimeMillis();
+                setRotationAnimationJumpcut(a);
+                AmLog.i(TAG, "portrait black curtain armed curtain=" + curtainAdded);
+            } else {
+                curtainAdded = false;
             }
-            sAppliedLandscape = false;
-            clearRotationSnapshot();
-            clearRotationCover();
-            if (!sIpqOn) dropPrewarmFragment();
-            sPrewarmFailed = false;
         } catch (Throwable t) {
-            AmLog.e(TAG, "forcePortrait FAILED", t);
+            AmLog.e(TAG, "forcePortrait prepare FAILED", t);
+            return;
+        }
+        final Runnable apply = new Runnable() {
+            public void run() {
+                try {
+                    if (a.isFinishing()) {
+                        sAppliedLandscape = false;
+                        clearRotationSnapshot();
+                        clearRotationCover();
+                        return;
+                    }
+                    sRestoring = true;
+                    try {
+                        a.setRequestedOrientation(PORTRAIT);
+                    } finally {
+                        sRestoring = false;
+                    }
+                    sAppliedLandscape = false;
+                    if (!fromLandscape) {
+                        clearRotationSnapshot();
+                        clearRotationCover();
+                    }
+                    if (!sIpqOn) dropPrewarmFragment();
+                    sPrewarmFailed = false;
+                } catch (Throwable t) {
+                    AmLog.e(TAG, "forcePortrait FAILED", t);
+                }
+            }
+        };
+        if (curtainAdded && decor != null) {
+            // 与 setLandscape 同一套合成时序，但回竖屏没有 ActionSheet 要关：
+            // 120ms + 两帧足够让黑幕进 old-window snapshot，比原来少等约 180ms。
+            decor.postDelayed(new Runnable() {
+                public void run() {
+                    decor.postOnAnimation(new Runnable() {
+                        public void run() {
+                            decor.postOnAnimation(apply);
+                        }
+                    });
+                }
+            }, PORTRAIT_CURTAIN_COMPOSITE_MS);
+        } else {
+            apply.run();
         }
         if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
         sHandler.postDelayed(new Runnable() {
