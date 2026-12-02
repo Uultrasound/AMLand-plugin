@@ -1,0 +1,61 @@
+name: publish-1.3.1
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-1.3.1.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-release') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply AMLand 1.3.1 patch source
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/LKlPx2K8zc" -o /tmp/amland-1.3.1-source.zip
+          rm -rf /tmp/amland-1.3.1-source
+          mkdir -p /tmp/amland-1.3.1-source
+          unzip -q /tmp/amland-1.3.1-source.zip -d /tmp/amland-1.3.1-source
+          cp -a /tmp/amland-1.3.1-source/. .
+
+      - name: Commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md src/io/github/uultrasound/amland/plugin/LandscapeCore.java
+          git commit -m "release: AMLand 1.3.1 patch source" || true
+          git push origin HEAD:main
+
+      - name: Download prebuilt plugin
+        run: |
+          mkdir -p dist
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/EciTHWhapm" -o dist/amland-1.3.1.zip
+          echo "3818c10121cc71cc42af87413e5d3ebe7d8b681ccbc907b7117ff07c2c82dc14  dist/amland-1.3.1.zip" | sha256sum -c -
+          test -s dist/amland-1.3.1.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.3.1
+          name: AMLand 1.3.1
+          target_commitish: main
+          draft: false
+          prerelease: false
+          body: |
+            AMLand 1.3.1 小版本补丁，基于正式发布的 1.3.0。
+
+            - 横屏切回竖屏也先铺纯黑幕，和竖屏转横屏同一套路径，不再直接裸切。
+            - 回竖屏没有 ActionSheet 要关，黑幕合成等待从 300ms 缩到 120ms + 两帧，少等约 180ms。
+            - 进横屏仍保持原来的 300ms；不改 1.3.0 的横屏转场、队列和歌词逻辑。
+            - 回竖屏黑幕在播放页就绪后自适应淡出，最长只压 2.5 秒。
+
+            安装：下载 amland-1.3.1.zip，不要解压；AM++ → 插件 → + → 导入 zip → 启用 → 重启 Apple Music。
+          files: dist/amland-1.3.1.zip
