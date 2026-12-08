@@ -46,6 +46,14 @@
 
 > AM++ 官方目前只适配 Google Play 版 Apple Music，本插件同样只保证 Play 版；其它渠道包（如国区/第三方分发）类名与资源可能不同，未做验证。
 
+### Apple Music 7.1.0 beta —— 当前版本未适配
+
+- **现在这条线（1.3.2）只测过 7.0.3。** 它是从 1.3.1 蓝本长出来的，不含 7.1.0 的任何入口修补。
+- 7.1.0 上的症状：竖屏播放页三点菜单里不会出现「横屏模式」。原因有两处 —— `common.actionsheet.t` / `common.actionsheet.e` 两个类被删、数据源搬到混淆类 `jh`；`BottomSheetBehavior` 的 `state` 字段从 `n0` 改名，旧逻辑读不到值、按 0 判成「已收起」，门禁直接跳过挂载。
+- 1.3.2 分支曾做过入口修补（门禁放宽成「只跳过明确收起/隐藏」、按实例反射挂 `getItemCount` / `getItemAtIndex`、200ms 补挂），但该分支连同 1.3.3~1.3.6 一起废弃，**未合并回当前线**。
+- 即便把入口补丁移植回来，7.1.0 上还有 AM++ 1.7.3 引起的转屏崩溃：`Unable to destroy activity` ← `handleRelaunchActivityInner` ← `FragmentContainerView.removeView` ← `dispatchDetachedFromWindow` NPE（null child），栈里没有插件的帧。1.7.3 的「平板播放器」改动会往 `FragmentContainerView` 里加视图，重建销毁时留下空子视图；**关掉液态玻璃可能避开，退回 1.7.2 也是一条路**。插件侧无法兜住。
+- 结论：想用 7.1.0 = 先移植入口补丁（小改动，但要真机验证）+ 规避 AM++ 1.7.3 的崩溃。**目前没有实测组合**，别当已支持。
+
 ## 安装
 
 1. 先确认已装好 **AM++**，并在 AM++ 里启用。
