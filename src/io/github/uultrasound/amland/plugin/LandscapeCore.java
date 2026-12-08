@@ -78,6 +78,11 @@ public class LandscapeCore {
     private static WeakReference<View> sOldFreezeRef = new WeakReference<>(null);
     /** 1.2.25：转屏前的纯黑幕布；旧窗口 snapshot 是黑的，MIUI 缩成卡片也不会露出播放页/菜单。 */
     private static WeakReference<View> sOldBlackCurtainRef = new WeakReference<>(null);
+    /* 1.5.0：横屏队列的磨砂玻璃材质（当前封面模糊 + 压暗）缓存。 */
+    private static android.graphics.drawable.Drawable.ConstantState sFrostState;
+    private static String sFrostStateKey = "";
+    private static String sFrostApplyKey = "";
+    private static long sFrostApplyAtMs;
     private static boolean sRestoring = false;
     private static boolean sWatching = false;
     private static boolean sInFg = false;
@@ -151,12 +156,10 @@ public class LandscapeCore {
                         if (activity == null || !LandscapeCore.sRotationCoverArmed
                                 || (!LandscapeCore.sWant && !LandscapeCore.sReturnTransition)) return;
                         LandscapeCore.setRotationAnimationJumpcut(activity);
-                        try {
-                            // 1.2.25：新窗口第一帧直接纯黑，不再贴旧帧；黑屏等播放页加载好再撤。
-                            activity.getWindow().setBackgroundDrawable(
-                                    new android.graphics.drawable.ColorDrawable(0xFF000000));
-                        } catch (Throwable ignored) {
-                        }
+                        // 1.4.1：不再把窗口背景刷成纯黑。
+                        // AM 在 onCreate 期间就会按窗口背景亮度给搜索框、右上角菜单按钮这些半透明控件定色，
+                        // 刷黑会让它们定成深色且不会自己恢复（1.4.0 只把背景还原了，控件还是残留深色）。
+                        // 首帧防闪由 onCreate.after 挂的黑幕负责，窗口要到 onResume 后才会真正画出来，够盖住。
                     }
                 }});
                 AmLog.i(TAG, "hook window background OK");
@@ -1274,6 +1277,8 @@ public class LandscapeCore {
     private static java.lang.ref.WeakReference<View> sMatPaneRef;
     private static java.lang.ref.WeakReference<View> sMatOverlayRef;
     private static boolean sMatNight;
+    /** 1.5.2：材质缓存对应的歌曲签名，换歌时据此重刷。 */
+    private static String sMatKey = "";
     private static long sMatProbeAt;
 
     /** 原生队列右栏的“苹果材质”：浅色暖灰半透明、深色炭灰半透明，
@@ -1315,21 +1320,30 @@ public class LandscapeCore {
             long nowStyle = SystemClock.uptimeMillis();
             if (!fresh && nowStyle - sLastQueueStyleAtMs < 1600L) return;
             sLastQueueStyleAtMs = nowStyle;
+            if (!fresh) {
+                // 1.5.2：换歌也要重刷材质，不然面板一直停在上首歌的底色。
+                String probe = frostedKey(a);
+                if (!probe.equals(sMatKey)) fresh = true;
+            }
             if (fresh) {
                 sMatPaneRef = new java.lang.ref.WeakReference<View>(pane);
                 sMatNight = night;
+                sMatKey = frostedKey(a);
                 int top = 0xF2505052;
                 int bottom = 0xF238383A;
                 int stroke = 0x1FFFFFFF;
-                android.graphics.drawable.GradientDrawable gd =
-                        new android.graphics.drawable.GradientDrawable(
-                                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                                new int[]{top, bottom});
                 float r = dp(24);
-                gd.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
-                gd.setStroke(dp(1), stroke);
-                pane.setBackground(gd);
-                pane.setClipToOutline(true);
+                // 1.5.0：原生 pane 也换成磨砂玻璃，取不到封面退回灰渐变。
+                if (!applyFrostedPanel(pane, a, r, dp(1))) {
+                    android.graphics.drawable.GradientDrawable gd =
+                            new android.graphics.drawable.GradientDrawable(
+                                    android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                                    new int[]{top, bottom});
+                    gd.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+                    gd.setStroke(dp(1), stroke);
+                    pane.setBackground(gd);
+                    pane.setClipToOutline(true);
+                }
                 if (pane instanceof ViewGroup) {
                     ViewGroup pg = (ViewGroup) pane;
                     for (int i = 0; i < pg.getChildCount(); i++) {
@@ -1342,21 +1356,31 @@ public class LandscapeCore {
                     // 原生 pane 根自己的黑色背景会盖住 root background；插一层贴底材质，
                     // 内容仍在它上面，视觉上就是整块苹果材质。
                     if (pane instanceof android.widget.FrameLayout) {
-                        android.widget.FrameLayout ov = new android.widget.FrameLayout(pane.getContext());
-                        android.graphics.drawable.GradientDrawable og =
-                                new android.graphics.drawable.GradientDrawable(
-                                        android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                                        new int[]{top, bottom});
-                        og.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
-                        og.setStroke(dp(1), stroke);
-                        ov.setBackground(og);
-                        ov.setClickable(false);
-                        ov.setFocusable(false);
-                        ov.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                        pg.addView(ov, 0, new android.widget.FrameLayout.LayoutParams(
-                                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-                        sMatOverlayRef = new java.lang.ref.WeakReference<View>(ov);
+                        View existing = sMatOverlayRef == null ? null : sMatOverlayRef.get();
+                        android.widget.FrameLayout ov = null;
+                        if (existing instanceof android.widget.FrameLayout && existing.getParent() == pane) {
+                            ov = (android.widget.FrameLayout) existing;
+                        }
+                        boolean created = ov == null;
+                        if (created) ov = new android.widget.FrameLayout(pane.getContext());
+                        if (!applyFrostedPanel(ov, a, r, dp(1))) {
+                            android.graphics.drawable.GradientDrawable og =
+                                    new android.graphics.drawable.GradientDrawable(
+                                            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                                            new int[]{top, bottom});
+                            og.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+                            og.setStroke(dp(1), stroke);
+                            ov.setBackground(og);
+                        }
+                        if (created) {
+                            ov.setClickable(false);
+                            ov.setFocusable(false);
+                            ov.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                            pg.addView(ov, 0, new android.widget.FrameLayout.LayoutParams(
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+                            sMatOverlayRef = new java.lang.ref.WeakReference<View>(ov);
+                        }
                     }
                 }
                 AmLog.i(TAG, "queue material: night=" + night + " pane="
@@ -5884,17 +5908,18 @@ public class LandscapeCore {
             int sub = 0x8CFFFFFF;
 
             android.widget.FrameLayout ov = new android.widget.FrameLayout(ctx);
-            // 自绘侧栏就是用户真正看到的队列面板：创建时直接用固定灰材质，
-            // 不要先铺深色再等 tick 改，否则会黑一下再变灰。
-            android.graphics.drawable.GradientDrawable gd =
-                    new android.graphics.drawable.GradientDrawable(
-                            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                            new int[]{0xFF505052, 0xFF38383A});
+            // 1.5.0：自绘侧栏直接用磨砂玻璃（当前封面模糊 + 压暗），取不到封面才退回灰渐变。
             float r = 24f * d;
-            gd.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
-            gd.setStroke((int) (1f * d), 0x1FFFFFFF);
-            ov.setBackground(gd);
-            ov.setClipToOutline(true);
+            if (!applyFrostedPanel(ov, act, r, d)) {
+                android.graphics.drawable.GradientDrawable gd =
+                        new android.graphics.drawable.GradientDrawable(
+                                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                                new int[]{0xFF505052, 0xFF38383A});
+                gd.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
+                gd.setStroke((int) (1f * d), 0x1FFFFFFF);
+                ov.setBackground(gd);
+                ov.setClipToOutline(true);
+            }
             // 面板是 DecorView 最上层；空白区域也必须吃掉触摸，否则列表没挂上时
             // 点击会穿透到后面的歌词/播放控件。
             ov.setClickable(true);
@@ -5983,7 +6008,7 @@ public class LandscapeCore {
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT, (int) (58f * d)));
 
             View divider = new View(ctx);
-            divider.setBackgroundColor(0x1FFFFFFF);
+            divider.setBackgroundColor(0x14FFFFFF);
             col.addView(divider, new android.widget.LinearLayout.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT, (int) (1f * d)));
 
@@ -6564,6 +6589,7 @@ public class LandscapeCore {
         }
         logCfgOnce(activity);
         ensureDebugReceiver();
+        maybeRefreshFrosted(activity);
         long nowMs = SystemClock.uptimeMillis();
         int nowOrientation = activity.getResources().getConfiguration().orientation;
         if (nowOrientation != sLastTickOrientation) {
@@ -7705,6 +7731,222 @@ public class LandscapeCore {
         } else if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) collectImageViews(g.getChildAt(i), out);
+        }
+    }
+
+    /* ---------------------- 1.5.0 磨砂玻璃材质 ---------------------- */
+
+    /** 取当前封面当材质源：优先实时页面上的 artwork，其次转场时留下的拷贝。 */
+    private static android.graphics.Bitmap frostSource(Activity a) {
+        try {
+            View decor = a == null || a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor != null) {
+                View v = findByIdName(decor, "artwork_image");
+                if (!(v instanceof android.widget.ImageView)) v = findByIdName(decor, "fullplayerSongImage");
+                if (v instanceof android.widget.ImageView) {
+                    android.graphics.Bitmap b = ipqBitmapOf(((android.widget.ImageView) v).getDrawable());
+                    if (b != null && !b.isRecycled() && b.getWidth() > 8) return b;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) return sIpqCoverBmp;
+        return null;
+    }
+
+    /** 8x8 采样算个指纹：换封面立刻能发现，代价可以忽略。 */
+    private static int coverSignature(android.graphics.Bitmap b) {
+        if (b == null || b.isRecycled()) return 0;
+        try {
+            android.graphics.Bitmap tiny = android.graphics.Bitmap.createScaledBitmap(b, 8, 8, true);
+            int[] px = new int[64];
+            tiny.getPixels(px, 0, 8, 0, 0, 8, 8);
+            int h = 17;
+            for (int i = 0; i < 64; i++) h = h * 31 + px[i];
+            if (tiny != b) tiny.recycle();
+            return h;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static String frostedKey(Activity a) {
+        String k = "";
+        try {
+            View decor = a == null || a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor != null) k = ipqSongKey(decor);
+        } catch (Throwable ignored) {
+        }
+        if (k == null) k = "";
+        if (k.length() == 0) {
+            android.graphics.Bitmap b = sIpqCoverBmp;
+            k = b == null || b.isRecycled() ? "none" : ("cover" + b.getWidth() + "x" + b.getHeight());
+        }
+        int sig = coverSignature(frostSource(a));
+        return k + "|" + sig;
+    }
+
+    /** 缩到很小 → 两趟可分离盒式模糊 → 放大回去。小图上做，代价可以忽略。 */
+    private static android.graphics.Bitmap frostBlur(android.graphics.Bitmap src, int targetW) {
+        if (src == null || src.isRecycled()) return null;
+        try {
+            int sw = Math.max(1, src.getWidth());
+            int sh = Math.max(1, src.getHeight());
+            int w = Math.max(24, Math.min(targetW, sw));
+            int h = Math.max(24, (int) ((float) sh * w / sw));
+            android.graphics.Bitmap small = android.graphics.Bitmap.createBitmap(
+                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(small);
+            android.graphics.Paint bp = new android.graphics.Paint();
+            bp.setFilterBitmap(true);
+            c.drawBitmap(src, null, new android.graphics.Rect(0, 0, w, h), bp);
+            int[] px = new int[w * h];
+            small.getPixels(px, 0, w, 0, 0, w, h);
+            int r = Math.max(2, Math.min(6, w / 14));
+            px = boxBlurPass(px, w, h, r, true);
+            px = boxBlurPass(px, w, h, r, false);
+            px = boxBlurPass(px, w, h, r, true);
+            px = boxBlurPass(px, w, h, r, false);
+            small.setPixels(px, 0, w, 0, 0, w, h);
+            return small;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "frostBlur FAILED", t);
+            return null;
+        }
+    }
+
+    private static int[] boxBlurPass(int[] in, int w, int h, int r, boolean horizontal) {
+        int[] out = new int[in.length];
+        int len = horizontal ? w : h;
+        int outer = horizontal ? h : w;
+        for (int o = 0; o < outer; o++) {
+            int s0 = 0, s1 = 0, s2 = 0, s3 = 0, cnt = 0;
+            for (int i = -r; i < len; i++) {
+                int add = i + r;
+                if (add < len) {
+                    int p = horizontal ? in[o * w + add] : in[add * w + o];
+                    s0 += (p >>> 24) & 0xFF;
+                    s1 += (p >>> 16) & 0xFF;
+                    s2 += (p >>> 8) & 0xFF;
+                    s3 += p & 0xFF;
+                    cnt++;
+                }
+                int rem = i - r - 1;
+                if (rem >= 0) {
+                    int p = horizontal ? in[o * w + rem] : in[rem * w + o];
+                    s0 -= (p >>> 24) & 0xFF;
+                    s1 -= (p >>> 16) & 0xFF;
+                    s2 -= (p >>> 8) & 0xFF;
+                    s3 -= p & 0xFF;
+                    cnt--;
+                }
+                if (i >= 0 && cnt > 0) {
+                    int d = horizontal ? (o * w + i) : (i * w + o);
+                    out[d] = (((s0 / cnt) & 0xFF) << 24) | (((s1 / cnt) & 0xFF) << 16)
+                            | (((s2 / cnt) & 0xFF) << 8) | ((s3 / cnt) & 0xFF);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static android.graphics.drawable.Drawable.ConstantState buildFrostedState(
+            Activity a, float radiusPx, float dpi) {
+        android.graphics.Bitmap bmp = frostBlur(frostSource(a), 128);
+        if (bmp == null) return null;
+        try {
+            // 1.5.1：材质做成完全不透明。
+            // 之前描边 + 半透明底会让背后 AM 原生 pane 的卡片边线透出来，
+            // 顶边一条横线、左上角一道大弧、右边一条竖线，就是那些"不和谐的线条"。
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
+                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(out);
+            c.drawColor(0xFF0A0A0C);
+            android.graphics.Paint cover = new android.graphics.Paint();
+            cover.setFilterBitmap(true);
+            cover.setAlpha(235);
+            c.drawBitmap(bmp, 0f, 0f, cover);
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(0x33000000);
+            c.drawRect(0, 0, w, h, p);
+            p.setShader(new android.graphics.LinearGradient(0, 0, 0, h,
+                    0x1A000000, 0x99000000, android.graphics.Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+            android.graphics.drawable.BitmapDrawable bd =
+                    new android.graphics.drawable.BitmapDrawable(a.getResources(), out);
+            bd.setFilterBitmap(true);
+            return bd.getConstantState();
+        } catch (Throwable t) {
+            AmLog.e(TAG, "buildFrostedState FAILED", t);
+            return null;
+        }
+    }
+
+    /** 把面板换成磨砂玻璃；取不到封面时返回 false，由调用方退回原来的灰渐变。 */
+    private static boolean applyFrostedPanel(View v, Activity a, float radiusPx, float dpi) {
+        if (v == null || a == null) return false;
+        try {
+            String key = frostedKey(a) + "|" + (int) radiusPx;
+            android.graphics.drawable.Drawable.ConstantState cs = sFrostState;
+            if (cs == null || !key.equals(sFrostStateKey)) {
+                cs = buildFrostedState(a, radiusPx, dpi);
+                sFrostState = cs;
+                sFrostStateKey = cs == null ? "" : key;
+                if (cs != null) AmLog.i(TAG, "frosted material built key=" + key);
+            }
+            if (cs == null) return false;
+            android.graphics.drawable.Drawable d = cs.newDrawable(v.getResources());
+            v.setBackground(d);
+            setRoundedLeftOutline(v, radiusPx);
+            v.setClipToOutline(true);
+            return true;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "applyFrostedPanel FAILED", t);
+            return false;
+        }
+    }
+
+    /** 左边两角 24dp 圆角、右边贴边的轮廓，给 clipToOutline 用。 */
+    private static void setRoundedLeftOutline(View v, final float radiusPx) {
+        try {
+            v.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                public void getOutline(View view, android.graphics.Outline outline) {
+                    try {
+                        int w = view.getWidth();
+                        int h = view.getHeight();
+                        if (w <= 0 || h <= 0) return;
+                        android.graphics.Path path = new android.graphics.Path();
+                        float rr = Math.min(radiusPx, Math.min(w, h) / 2f);
+                        path.addRoundRect(0f, 0f, (float) w, (float) h,
+                                new float[]{rr, rr, 0f, 0f, 0f, 0f, rr, rr},
+                                android.graphics.Path.Direction.CW);
+                        outline.setConvexPath(path);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 换歌时给已经开着的自绘面板换一张材质，1.2s 节流。 */
+    private static void maybeRefreshFrosted(Activity a) {
+        try {
+            android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
+            if (ov == null || a == null) return;
+            long now = SystemClock.uptimeMillis();
+            if (now - sFrostApplyAtMs < 1200L) return;
+            String key = frostedKey(a);
+            if (key.equals(sFrostApplyKey)) return;
+            sFrostApplyAtMs = now;
+            float d = ov.getResources().getDisplayMetrics().density;
+            if (applyFrostedPanel(ov, a, 24f * d, d)) {
+                sFrostApplyKey = key;
+                AmLog.i(TAG, "ipq: frosted material refreshed");
+            }
+        } catch (Throwable ignored) {
         }
     }
 
