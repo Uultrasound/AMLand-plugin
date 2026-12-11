@@ -92,12 +92,12 @@ JDK=/path/to/jdk17 SDK=/path/to/android-sdk ./build.sh
 
 - 插件入口 `LandscapePlugin`（`AmppPlugin` 子类），在 `onLoad` 里拿到宿主 `ClassLoader`，把全部 hook 注册进 AM++ 的 `PluginHooks`。
 - `compat/` 是一层极薄的 API 兼容垫片：把 `XposedHelpers.findAndHookMethod / callMethod / newInstance`、`XposedBridge.hookMethod`、`XC_MethodHook` 映射到 `PluginHooks.hook(...)`，让已有的 hook 逻辑可以原样复用。
-- 播放页判定用 `BottomSheetBehavior` 的状态字段（`n0`）：`3` 展开=播放页，`4/5` 收起/隐藏=离开。
+- 播放页判定读 `BottomSheetBehavior` 的 `state`：`3` 展开=播放页，`4/5` 收起/隐藏=离开。宿主每次发版都可能重排这个字段名（`n0`→`k0`），属 D 级锚点，见 [DEV-NOTES](docs/DEV-NOTES.md)。
 - 横屏由 `Activity.setRequestedOrientation(SCREEN_ORIENTATION_LANDSCAPE)` 驱动；`sWant` 期间拦截宿主把方向改回竖屏的调用。
-- 队列面板走 AM 自己的 `QUEUE` pane：插件定位 `queue_main_content` 的 RecyclerView，按左栏实际宽度把它停靠到右栏，并隐藏歌词列根，避免 AM 的底色覆盖队列行。
+- 队列面板自绘（1.2.0 起不再切 AM 的 `QUEUE` pane）：面板宽度取左栏实际宽度停靠到右栏；若宿主自己把原生 pane 展开了，插件只同步它的材质，不接管它的行为。
 - 离开判定分三层：逐帧探针（`Choreographer`，连续 4 帧离开展开态）→ 等收起动画停下（state 不再是 `1/2`）→ 转竖屏。
 
-细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，性能相关见 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)。
+细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，性能相关见 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md)。**要改这份代码**，先看 [`docs/DEV-NOTES.md`](docs/DEV-NOTES.md)：版本号坑、废弃方案、锚点稳定性分级、待办都在那里。
 
 ### 分辨率自适应
 
