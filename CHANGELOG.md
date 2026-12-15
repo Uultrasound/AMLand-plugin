@@ -1,4 +1,347 @@
+## 1.6.45
+
+- 去掉头部自绘的「清除」。列表里已有一个「历史记录 / 清除」（只清历史），两个同名按钮作用域
+  完全不同（一个清空整个队列），并排出现极易误触，且红色自绘与原生那一行风格也不统一。关闭 `✕` 保留。
+- 去掉吸顶条下方那条通栏细线。原生那栏窄，1~2px 的短横不显眼；我们把吸顶条从 1469 拉到 2772
+  之后，它跟着被拉成一条"划开整栏"的长线。新增 `hideHairlines()` 清扫，只认 `android.view.View`
+  本体、高度 ≤5dp、带背景，子类（进度条等）一律不碰，命中数量打在 `ipq: hairlines hidden n=`。
+
+## 1.6.44
+
+- 修「打开队列一首歌都没有」：日志抓到 `ipq attach FAILED` +
+  `IllegalArgumentException: Scrapped or attached views may not be recycled`，栈在
+  `RecyclerView.onDetachedFromWindow ← removeViewInternal`。我们把列表从预热容器搬进侧栏时，
+  它正处在刚 rebind 完（items=3 的空队列占位）的状态，回收撞上"还挂着的视图"直接抛，
+  整个挂载进 catch —— 面板只剩标题条。改为在搬移窗口内跳过它的 `onDetachedFromWindow`
+  （视图马上要换父容器重新 layout，那次回收无意义），窗口外不影响 AM 自身行为。
+- 挂载失败不再直接放弃：260ms 后自动重挂，最多两次。
+
+## 1.6.43
+
+- 换歌时背景跟得慢，根因不在封面加载，在我们自己的轮询：以前只有 `tick()` 会发现换歌
+  （横屏稳定后 1s 一轮），`maybeRefreshFrosted` 里还压着 1200ms 节流。
+- 面板开着时改为 120ms 轻量轮询，只看 `artwork_image` 的 drawable 身份，不做遍历不做指纹；
+  发现换代后再等 160ms（避开 AM 自己的封面淡入，否则会拿到旧图），随即重建。面板一关即停。
+
+## 1.6.42
+
+- 队列背景（磨砂玻璃）以前每次打开都现建，且中间有一段灰底：`ipqEnsurePanel` 里一检测到
+  AM++ 有玻璃层就退回灰渐变，等下一个 tick 才被 `maybeRefreshFrosted` 盖成磨砂。
+- 面板创建时直接用磨砂材质（它不透明、画在 decor 最上层，与底下有无玻璃层无关），消掉灰底中间态。
+- 材质构建从"应用"里拆出（`ensureFrostedState`），面板没开时也在 tick 里提前建好并缓存，
+  点开只做 `newDrawable`。
+- 修掉重复构建：以前建完不记"已应用键"，下一个 tick 判键不一致又建一遍（日志里 built 紧跟 refreshed）。
+
+## 1.6.41
+
+**「播放队列打开后空白 / 只剩一条历史记录」的根因修复。** 1.6.40 的自动重建把一个偶发退化变成了每秒一次的
+死循环，这一版把循环的两端都堵掉。
+
+- 失效判定改口径：`maybePrewarmQueue` 以前要求列表「还挂在预热容器里」才算活着。但面板打开时我们本来就把
+  这个 RecyclerView 搬进了右栏，它永远不在预热容器里 → 每个 tick 都判「stale state reset」→ 删一遍、建一遍。
+  现在只认「还挂在当前 decor 里」。
+- `dropPrewarmFragment` 改为优先走**同步** `commitNow` / `commitNowAllowingStateLoss`。以前用异步 `commit()`，
+  同一帧回头查 `fragViewOf(frag).getParent()` 必然是 attached，判定必然失败，于是 fragment 一直删不掉、
+  `known` 一路涨到 114。同步提交后判定才有意义；同步接口缺失时才退回异步。
+- 兜底：两次真正重建之间加 1.5s 冷却，`dropPrewarmFragment` 加防重入。任何路径都不该再把这里变成死循环。
+- 实测（25 次连续开合）：`known=1` 全程不增长，25 次 `diag open#` 全是 `items=103`，无 `stale state reset`、
+  无 `still attached`、无 FATAL；关闭后 `rv returned … items=103` 正常回位。
+
+## 1.6.40
+
+- 面板退化（`items<=3` 且带「队列中无音乐」占位）时自动重建预热并重新挂载，最多 2 次。
+- **撤回原因**：重建本身没有节流，配合 1.6.39 里仍会失败的 drop，形成每秒一轮的重建循环，面板反而彻底空白。
+  1.6.41 从判定与提交两端修掉，重建逻辑得以真正生效。
+
+## 1.6.39
+
+- `dropPrewarmFragment` 改为不认名字的反射调用：`getChildFragmentManager` / `beginTransaction` 这些名字被 AM
+  抹掉了，旧代码抛 `NoSuchMethodException` 又被 `catch` 吞掉，看上去「删除了」其实一次都没删成。
+  改成从容器取子 FM、`newBackStackRecord`、扫四参 `doAddOp(…, opcode=3)`。
+
+## 1.6.38
+
+- 移除 1.6.34 的「删除推迟」屏蔽（`shieldDetach`）。1.6.36 的冻结遍历已覆盖同一问题，两者并存只会多一次
+  "少删一帧" 的空转。`removeView / removeViewAt / removeAllViews` 钩子保留，但只在 detach 遍历中记录。
+- 诊断收敛：`logRemoval` 从"销毁后 3 秒窗口内全打"改为"只在 `dispatchDetachedFromWindow` 遍历中打"，
+  平时零输出。
+
+## 1.6.37
+
+- 修一处**退出应用时**的崩溃：`No view found for id 0x3e … for fragment NewPlayerQueueViewFragment (tag=amland_prewarm)`。
+  预热 fragment 还挂在 FragmentManager 里，但容器已被拆，AM 销毁时 FM 按容器 id 找视图直接抛异常。
+- `dropPrewarmFragment` 改为先确认 fragment 真的删除（看它还有没有 parent），删不掉就**保留屏外容器**；
+  `commitNowAllowingStateLoss` 失败时退回 `commitAllowingStateLoss`，再失败延迟 120ms 重试两次。
+- `Activity.onDestroy` 前先撤预热 fragment。
+
+## 1.6.36
+
+- **横竖屏切换闪退的真正修复。** 框架的 `ViewGroup.dispatchDetachedFromWindow` 会先缓存 `mChildren` 和计数，
+  再按下标逐个 detach；只要遍历中有任何一条私有路径删掉子视图（这些路径挂不上钩），数组前移、尾部变 null，
+  循环按旧下标跑就 NPE，整个 AM 进程被 `handleRelaunchActivity` 带走。
+- 改法：进入遍历时把子视图快照出来，把 `mChildrenCount` 临时置 0（框架的循环空转），由插件按快照逐个
+  `dispatchDetachedFromWindow`，退出时还原计数。数组不再被并发改写，空位无从产生。
+- 实测：单次测试 7315 次冻结遍历，0 次 FATAL。
+
+## 1.6.35
+
+- 屏蔽范围从"正在遍历的那个容器"扩大到"任何一层 detach 在进行"。
+- 进遍历前先压实已存在的空位（`HOLE … why=dispatch`）。
+- 尝试给 `removeViewInternal` / `removeViewInLayout` / `removeViews` / `detachViewsFromParent` /
+  `removeDetachedView` 挂探针，全部 `IllegalArgumentException`（私有方法挂不上），结论：拦不住，改走冻结。
+
+## 1.6.34
+
+- 兜底：detach 期间把 `removeView / removeViewAt / removeAllViews` 推迟到下一帧（`shield: defer`）。
+- 实测仍崩（26 次屏蔽全部命中公开接口，崩溃点不在这里），但把 AM++ 的
+  `TabletTranslationGlassSession$mount$9.onViewDetachedFromWindow:132 → close:210 → removeView` 打了出来。
+
+## 1.6.33
+
+- `dispatchDetachedFromWindow` 深度计数（`sDetachDepth`），删除日志带 `detachDepth` 与
+  `<<< REMOVE-DURING-DETACH` 标记。
+- `callerFrames` 过滤插件自身、AM++ 运行时、`de.robv`、反射帧，只留真正调用方。
+
+## 1.6.32
+
+- `removeView / removeViewAt / removeAllViews` 探针：销毁窗口内打印父容器、子视图和调用栈。
+- `scanHoles / sanitizeHoles`：反射读写 `mChildren` / `mChildrenCount`，销毁前扫树压实空位。
+
+## 1.6.31
+
+- 面板退化修复（"高强度召回后只剩历史记录一段"）：
+  - 复用探测跳过我们自己 `new` 出来的预热 fragment（它们只有历史记录，没有队列/继续播放，被当原生实例复用就是退化本身）
+  - `closeIpqNow` 里"还队列根可见性"是死代码（先置 `sIpqQRootRef = null` 再读，永远 null），改为先还原再丢引用
+- 新增 `diag open#N` 单行诊断（`rv/kids/items/vis/reuse/frag/synthetic/fragView/sticky/labels`）。
+
+## 1.6.30
+
+- 崩溃兜底记录器：未捕获异常时把状态快照写进 `Download/amland/crash-*.log`
+  （`want/applied/ipqOn/entering/restoring/returnTransition/req/cfgOri/finishing/destroyed`）。
+
+## 1.6.29
+
+- 面板退化补三处还原：队列 fragment 视图可见性、队列根可见性、玻璃浮层存在时跳过磨砂。
+
+## 1.6.26
+
+- **回滚扫描锚点。** 1.6.24 的强 measure/layout 扫描导致列表空白、只到顶部，整段锚点逻辑删除，
+  回到 1.6.23 的直接搬运。`scanAnchor` 保留但不再调用。
+
+## 1.6.9 – 1.6.25（归档汇总）
+
+这段时间没有逐版记录，按主题归并：
+
+- 反射搬运原生 `NewPlayerQueueViewFragment` 进右侧双栏 overlay，打通 FragmentManager / 事务 / `doAddOp` opcode
+  （必须为 1 = OP_ADD）、`copyFacadeFields` 补门面字段等一连串问题。
+- 三段（历史记录 / 队列 / 继续播放）顺序修正；原生吸顶条随滚动换字，钉死吸顶行。
+- 1.6.15 改文案并隐藏 `clear_button` 被否（原生「队列 / 清除」标题行必须保留），已回退。
+- 1.6.24 尝试用强 measure/layout 扫描定位「继续播放」段，失败，1.6.26 整套回滚。
+- 侧栏磨砂玻璃、换歌自动刷新在 1.6.13 / 1.6.14 落地。
+
+## 1.6.8
+
+- 反编译 7.1.0 找到视图不出来的真正原因：`NewPlayerQueueViewFragment.onCreate` 直接读基类 `c` 的门面字段
+  `c.a`（`Lqxf;`）并写 `a.a0 = PlayerMainFragment$n.QUEUE`，`c.b` 是 `Ldxf;`。正常由 `PlayerMainFragment` 注入
+  （它自己也持有同类型字段，例如 `y : Lqxf;`）。我们手动 `new` 的实例这两个字段是 null，`onCreate` 当场炸，
+  视图自然永远出不来（日志表现为 `prewarm post: view=null` + `timeout, no queue_main_content`）。
+- 新增 `copyFacadeFields`：遍历 fragment 自身→`c` 的字段，凡是 `com.apple.*` 类型且当前为 null 的，
+  就在 `PlayerMainFragment` 同类型字段里找非空实例注进去，再提交事务。日志会打 `facade fields copied=N`。
+- 1.6.7 的 opcode 修正（`doAddOp` 第 4 参必须是 1 = OP_ADD）保留。
+
+## 1.6.7
+
+- 1.6.6 日志终于走通：`fm via container … frag=NavHostFragment` → `fragment added parent=PlayerMainFragment tx=a`，说明 FM / 事务 / add 全通了，只是视图不出来。
+- 根因是 **op code 传错**：`BackStackRecord.d(int, Fragment, String, int)` 的第 4 参是 `doAddOp` 的 opcode，必须是 `1`（OP_ADD）。1.6.4~1.6.6 传的是 `0`（OP_NULL），事务提交了但 execute 时这条 op 什么都不做，所以 `queue_main_content` 永远等不到。改回 `1`。
+- 增加 `prewarm post: view=…` 打点（提交 600ms 后看 fragment 到底有没有 view、多大），方便下一轮直接判断。
+
+## 1.6.6
+
+- 1.6.5 的 accessor 一次没命中，说明扫到的 `f/a/d` 根本不是 Fragment —— 说明 FragmentManager 这条路靠字段扫是走不通的。
+- 换一条**确定存在**的路：decor 里的 `FragmentContainerView`（类名没被混淆）持有子 Fragment，`androidx.fragment.app.g` 上任何 0 参返回 FragmentManager 的方法都能吐出 FM。方法名可能被抹，所以按「0 参 + 返回类型是 Fragment 子类」取 fragment，再按「0 参 + 返回 FragmentManager 类型」取 FM。
+- `fm scan` 日志改成打全类名，方便下轮直接看清扫到了什么。
+
+## 1.6.5
+
+- 1.6.4 日志的 `fm scan depth` 显示：从 MainActivity 扫到 `f/a/d` 就再也扫不到 `m`（FragmentManager）了，FM 根本不在可达字段链上。
+- 改为「问对象自己」：扫的过程中，只要某个对象有 **0 参方法返回 FragmentManager 类型**（`Fragment.getParentFragmentManager` / `Activity.getSupportFragmentManager`），直接调用它拿 FM。日志实测这条链上是有 Fragment 实例的。
+- 拿到 FM 后仍走 `new androidx.fragment.app.a(fm)` → `d(...)` → `h(false)` 挂载。
+
+## 1.6.4
+
+- 1.6.3 日志证到 `fragBase=androidx.fragment.app.g` 对了，但 `fm=null`：静态解析 7.1.0 的 dex 后发现 **`FragmentManager` 上是真的没有 `beginTransaction` 了**（R8 内联掉了），所以按「返回事务类的方法」找 FM 永远找不到。
+- 改用两个真实锚点（dex 已验证）：
+  - `FragmentManager` = `androidx.fragment.app.m`，稳定特征是 `findFragmentById` —— `(int) → Fragment`；
+  - 事务 = `androidx.fragment.app.a`（BackStackRecord），**公开构造器直接吃 FragmentManager**，`add` 是 `d(int, Fragment, String, int)`。
+- 于是不再找 `beginTransaction`，直接 `new a(fm)` → `d(containerId, frag, tag, 0)` → `h(false)`（commit）把队列 fragment 挂进面板容器。
+- 全程仍按形态校验（包前缀 + 签名），不做盲写名字调用。
+
+## 1.6.3
+
+- 真正的根因：7.1.0 把**整个 androidx.fragment 包**都混淆了，`Fragment` 变成 `androidx.fragment.app.g`，`FragmentManager` / `FragmentTransaction` 的类名和方法名全被抹掉。所以 1.6.2 里 `Class.forName("androidx.fragment.app.FragmentManager")` 必然 `ClassNotFoundException`（日志已证）。
+- 改成完全不依赖名字的「按形状查找」：
+  - Fragment 基类 = 队列 fragment 继承链上第一个 `androidx.fragment.*` 类；
+  - FragmentTransaction = 带 `add(int, Fragment, String)` 方法的类；
+  - FragmentManager = 有 0 参方法返回该事务类的对象，从 Activity 按字段广度优先扫出来（只展开 `androidx.` / `com.apple.` 类型），并缓存。
+- `getFragments` / `beginTransaction` / `getView` / `commit` 全部按签名形态反射，不再写死方法名。
+- 队列 fragment 改用自带的 `newInstance(Bundle)` 创建；拿不到 `PlayerMainFragment` 时不再判失败，直接挂到 DecorView 上。
+- 保留 1.6.2 的三条容错（`fragment.m`/`.e` 缺失可跳过、`getSupportFragmentManager` 不再调用、AM++ `applyPanePresentation` 失败一次即停用）。
+
+## 1.6.2
+
+- 修「队列加载失败，请关闭面板后重试」：7.1.0 把 `MainActivity` 上 `W`→`a`→`d` 这套混淆字段换掉了，`findActivityFragmentManager` 一直返回 null，预热在 `parent not found` 就断了。改用 androidx 公开静态方法 `FragmentManager.findFragment(View)`，从 `player_fragments_host` 反推所属 fragment 再取 FragmentManager；`prewarm` 的 parent 也加了同样的兜底。
+- `prewarmQueue` 里 `com.apple.android.music.player.fragment.m` / `.e` 在 7.1.0 的 dex 中已不存在（原先 `Class.forName` 不在 try 内，直接让整条预热判失败），改为可选：查无此类就跳过控制器字段照常 add。
+- `ipqHideQueueFragment` 不再对 Activity 调 `getSupportFragmentManager`（7.1.0 抛 NoSuchMethodException），改走新的 FragmentManager 查找。
+- 停掉 AM++ `applyPanePresentation` 的每帧异常：1.7.5 没这个方法，失败一次即永久停用该路径，日志不再刷屏。
+
 # Changelog
+
+## 1.6.1
+按 1.6.0 的真机几何打点，修掉两个把 band 带偏的地方。
+
+实测（横屏 dec=1280）：
+
+```
+lyr[0+1280] art[144] band[144,718]
+recycler_view_gradients[0+1280] controls[0+0] player_controls[948+248] vocal_ctrl[0+0]
+botPad=365  lyric bottom top=728
+```
+
+- **基准点自我叠加**：`getLocationInWindow` 已经把 `translationY` 算进去了，上一帧平移过 -197，
+  下一帧再拿它算 `topPad`，等于拿「移过之后的位置」当基准，band 每帧往上爬。
+  改成 `baseTop = rl[1] - round(translationY)`，用未平移的顶边算 `topPad / clipBot`。
+- **`controls` 在横屏是 0 尺寸**：它是竖屏的底部块。横屏真正有尺寸的是 `player_controls[948+248]`，
+  所以下沿取 948 - 3dp，而不是回退到遍历。
+- **遍历兜底排除歌词列**：歌词行本身 `clickable`（点歌词跳转），旧逻辑把它当成“右下按钮”，
+  量到 728 就把下沿压进歌词中间。现在整棵 `lyrics_main_content` 子树都跳过。
+
+## 1.6.0
+按 AM 7.1.0 反编译出来的真实结构，重做横屏歌词视口的上下沿。
+
+反编译 `fragment_player_lyrics_sheet.xml`（7.1.0）得到的结构：
+
+```
+container(root)
+├─ current_player_item        顶部条（封面卡 + 歌名/歌手 + 更多/关闭）
+├─ recycler_view_gradients
+│   └─ lyrics_main_content    歌词 RecyclerView（0x7f0a0735）
+├─ tap_target_guideline       Guideline（百分比）
+├─ controls_tap_target        从 guide 到底部的黑色遮罩
+├─ controls (height_percent)  底部控制块，内含 player_controls
+├─ vocal_ctrl                 人声分离
+└─ no_lyrics_available_message
+```
+
+- **上沿公式多减了 `rl[1]`**：`clipBounds` 用的是控件自身坐标，而歌词列整体平移了 `-dy`，
+  控件内 y 对应窗口是 `rl[1] - dy + y`。旧代码写 `clipTop = dy + topPad - rl[1]`，
+  上沿落在 `al[1] - rl[1]`，比封面顶边高出整整一个 `rl[1]`（歌词列在窗口里的 y）。
+  下沿 `clipBot` 里 `rl[1]` 正好抵消所以是对的 —— 一上一下不同规则，看起来就是「上下沿不按规则」。
+  改成 `clipTop = dy + topPad`。
+- **下沿改用真实 id**：优先 `controls` → `player_controls`，取顶边作下界；取不到才回退到原来
+  「右下角可点控件」的遍历。旧写法在 7.1.0 上量到 728/848/1065 三种值轮着来，视口高度跟着抖。
+- **加校验**：`lyricClipMatches()` 每帧核对 `translationY` + `clipBounds`，被 AM 重排冲掉就重新贴。
+  旧逻辑只看 `translationY` 变没变，`sLyricApplied` 一旦为 true 就再也不管 clip 被改。
+- **加几何打点**：`lyrics geom ...` 每 2.5 秒一条，打印 `lyrics_main_content / artwork_container /
+  recycler_view_gradients / current_player_item / controls / player_controls / vocal_ctrl` 的窗口位置，
+  加上最终 band 的窗口上下沿，方便直接核对规则。
+
+## 1.5.4
+把转屏黑幕加回来 —— 没有系统旋转动画的机器，硬切太生硬。
+
+- `sCurtainOff` 改回 `false`：`showOldBlackCurtain`（转之前旧窗口铺黑，让 system old-window snapshot
+  和卡片都是黑的）+ `maybeAttachRotationCover`（新窗口先铺封面平均色，等播放页真的画出来再淡出）重新生效。
+- `rotationCoverReady` 放宽：7.1.0 上 `player_container` 取不到时，只要播放页容器铺开超过 1/3 屏高就算就绪，
+  不再一路判「没就绪」。
+- 黑幕压的时间从 6s/2.5s 收到 2.6s/1.5s：它只负责盖住转屏那一瞬，不能压成“看起来卡死了”。
+- 旧窗口快照（`ROTATION_SNAPSHOT_ENABLED`）仍然是关的，那条路径是整张 bitmap 贴过去，风险高。
+
+## 1.5.3
+修「退出播放页后回正太慢」（约 2.5s 才转回来）。
+
+- **进入宽限把真正的收起吞掉了**：`if (sEntering || age < 3000)` 里 `sEntering` 要等 `leaveNow` 才清，
+  转完横屏之后每次真收起都被判成“刚进横屏”直接 return，只能等 tick 的 2 次 streak（≈2s）+ 复检。
+  改成 `sWant && sEntering && age < 2500`，并且 `forcePortrait` 一进来就 `sEntering = false`。
+- **新增 `sLastCreateMs`**：转屏重建后 1.5s 内的 sheet=4 一律忽略（那一定是重建的假信号），
+  用这个替代原来过粗的 sEntering 宽限，真收起就能立刻响应。
+- **复检延时 420ms → 240ms**；开关已关时 `sOutStreak` 不再要求 2，第一次 tick 就回正。
+
+## 1.5.2
+修「竖屏点播放栏，没碰菜单却自己横屏／横竖来回抽」。
+
+- **tick 漏判 state 3**：判断写的是 `readState == LANDSCAPE`（=6），state 3（播放页展开）会一路走到
+  `sOutStreak++`。日志实录 `out of player streak=5 state=3 want=true` —— 人在播放页里被判成已离开，
+  接着 scheduleLeave + 回竖屏。改用 `isPlayerState(readState)`。
+- **sheet 报 4 不再立刻回竖屏**：转屏重建时 sheet 必然先报一次 4，立刻 `forcePortrait` 会和“刚转过来”打架。
+  交给 `scheduleLeave`，420ms 后复查，回到 3/6 就取消。
+- **横屏改一次性**：离开播放页（含裸退）就把开关关掉、状态清空。下次进播放页是竖屏，
+  只有用户自己在三点菜单点开才横屏。
+
+## 1.5.1
+修「进横屏 → 裸退 → 再点下栏播放器 → 界面缩成一条横屏卡片、上下全黑」。
+
+- 以前 `onStop` 里遇到「开关还开着」就直接 `return`，注释写的是“留到回前台再判”。
+  可裸退时窗口还是 `2772x1280`，显示已经转回竖屏，系统只能按 `1280/2772` 把它缩到 591 高居中画出来——
+  就是那块“横屏播放页缩成一条”的东西，跟黑幕无关，是窗口尺寸和显示方向对不上。
+- 现在裸退（home / back / 划掉）一律当场回竖屏：清 `sWant/sAppliedLandscape/sEntering`、
+  清 sheet 状态缓存、`forcePortrait`，把下一次进入当成全新一次来做。
+- 进入期的 3 秒宽限（1.5.0）继续兜住“重建时 sheet 先报 4”的假离开。
+
+## 1.5.0
+把“转屏控制”从四个地方抢方向盘，砍回到一个地方。
+
+- **删掉帧探针**（`frameProbe`）。7.1.0 的 sheet 在转场动画里会短暂报 `1/2`，旧逻辑把它当“已经离开播放页”，
+  一判错就跑 `forcePortrait` + 挂黑幕 —— 视频里那块黑屏就是它。
+- **删掉黑幕和旧窗口快照**（`showOldBlackCurtain` / `maybeAttachRotationSnapshot` / `maybeAttachRotationCover`）。
+  本来只是为了盖住旋转那一帧，结果一直挂着不撤，成了“黑屏”的主角。
+- **删掉 `quickLeaveCheck` 快路径**，和 tick 里的 out-streak 抢跑重复。
+- **`setRequestedOrientation` 不再见一枪改一枪**：只有「刚进横屏 3 秒内」或「播放页确实还开着（state 3/6）」才接管，
+  其余放行 AM 自己的请求。这是之前 4 次 relaunch 来回横竖的根源。
+- **进后台不再自动关开关**。开关只认用户点击，否则一进后台就变「已关闭」。
+- 转场统一走 `JUMPCUT`（不播旋转动画），进入/退出各只请求一次方向。
+
+## 1.4.4
+修 7.1.0 上「点下栏播放器进去一会儿就被弹回竖屏 / 黑屏」。
+
+- 根因：`BottomSheetBehavior.STATE_HALF_EXPANDED = 6`。7.1.0 在转场后会短暂停在 6，`frame probe` 只认 3，
+  连判 4 帧就当成「已经离开播放页」→ `leaveNow` → `mode -> false` + `forcePortrait` + 挂黑幕，
+  一次误判把整套回竖屏流程跑了一遍。日志实录：`frame probe -> left player (state=6)` → `leave confirmed (from=6 now=6)` → `mode -> false`。
+- 现在 3 和 6 都算「人在播放页」（`isPlayerState`），所有 leave 判定统一走它：frame probe、quickLeaveCheck、scheduleLeave 复查、进横屏/保持横屏分支。
+- 黑幕就绪判定加 7.1.0 兜底：`player_fragments_host` 找不到时退一步看播放页 sheet 是否已在窗口里，避免一直判「没就绪」压成黑屏。
+
+## 1.4.3
+- 裸退（back / 被系统结束）时先回正再销毁：Activity 正在 finish 就不再「保持横屏」，清掉黑幕和状态后退回竖屏，避免进程挂掉后桌面跟着横屏。
+- AM++ 1.7.5 已经没有 `FragmentTabletDualPaneSession.applyPanePresentation`（SDK v2 换实现），反射失败一次就置死、不再每帧试，去掉每 1.5s 一条的 NoSuchMethodException 噪音。
+
+## 1.4.2
+修 1.4.1 打开三点菜单直接卡死（ANR，`Waited 5000ms for MotionEvent(action=DOWN)`）。
+
+- 根因是我自己在 1.4.1 引入的死循环：`readState` 里 `n0` 字段越界时走 `continue`，跳过了 `i++`，同一个字段被反复 `Field.get`。7.1.0 的 `n0` 恰好越界（2772），于是主线程原地打转。
+- `readState` 整体重写：`getState()` → `setState(int)` 实录状态 → `n0`（带 0..6 校验）。不再有第二个扫描分支，也不会有跳不过去的自增。
+- `getState()` 反射失败一次就置 `sApiDead`，不再逐帧抛异常（7.1.0 上它大概率被改名了）。
+
+## 1.4.1
+修 1.4.0 在 7.1.0 上的「进横屏立刻弹回竖屏」。
+
+- 根因：`BottomSheetBehavior` 的状态字段 `n0` 在 7.1.0 里换了含义（实测读到的是 2772 / 1280 这种屏幕尺寸值），旧代码不带范围校验直接采信，逐帧探针以为已经离开播放页，1.5s 后就把窗口转回竖屏。
+- 读取顺序改成：`getState()`（可用时）→ `setState(int)` 调的实录状态 → 值落在 0..6 的字段。`sSheetState` 这条在 7.1.0 上实测是准的（日志里 2/3/4/5/6 全程正确）。
+- `n0` 分支加 0..6 范围校验，越界就当没读到。
+- `setState` 只认播放页那个 behavior（`*PlayerBottomSheetBehavior` 或已缓存的实例），避免其它 sheet 覆盖状态。
+
+## 1.4.0
+适配 Apple Music 7.1.0（versionCode 1631+）。横屏主体逻辑没动，重做的是「横屏模式」这一行怎么挂进三点菜单。
+
+- **入口不再依赖被删的 actionsheet 类**：`common.actionsheet.t` / `e` 在 7.1.0 已删除，原来按类名挂的 `getItemCount` / `getItemAtIndex` 和点击漏斗改成「类还在就挂、不在就跳过」，不再抛异常。
+- **数据源按实例挂**：从当前 sheet 的列表 adapter（或 fragment 字段）拿到数据源对象，用它的**实际类**反射取 `getItemCount` / `getItemAtIndex`，一个类只挂一次，按 `thisObject` 过滤当前 sheet。类名每版都变也不影响。
+- **状态读取改走 androidx API**：优先调 `BottomSheetBehavior.getState()`（公共 API，字段改名也读得到），失败才退回字段扫描；`onSheetCall` 也从「认 AM 自己的 PlayerBottomSheetBehavior 子类名」改成「认任意 *BottomSheetBehavior 父类」。
+- **门禁放宽 + 补挂**：从「只认 expanded / unknown」（7.1.0 上 create 阶段可能读到 0 被当成收起，直接跳过挂载）改成「只跳过明确 collapsed / hidden」，读不到就 200ms 后再看一次。
+- **兜底**：数据源拿不到时从 RecyclerView 的 adapter 取；行类型 `CommonHeaderCollectionItem` 不存在就从数据源里取一条真实行当模板、用它的类实例化；`ActionSheetDialogFragment` 整类没了就退到 `Fragment#onViewCreated`，用「类名含 actionsheet」或「列表里是 HeaderCollectionItem 行」两条结构特征筛选。
+- 同一 sheet 重复触发不会挂出两行。
+
+## 1.3.3
+- 歌词视口的下界改成实测：取右下那排控件（查看完整歌词 / 队列 / 音量…）里最靠上的顶边，再留 3dp。
+- 起因：宿主不画翻译键时（日志里 `tr=false`），下界退回 18.6% 这个默认值，在 K80U 横屏上正好压进最后一行歌词，只露出字的顶横，看像一道断线。
+- 翻译键存在时仍取两者里更保守的那个（`max`），保证不压到翻译键。
+- 上界仍是封面容器顶边，未改。
 
 ## 1.3.2
 自 1.3.1 起的打磨版，横屏主流程一行没动，只修观感和材质。
@@ -9,8 +352,6 @@
 - **材质跟着换歌**：签名 = 歌曲标题/副标题 + 封面 8×8 采样指纹，变了就重建，1.6s 节流。原来只比对 pane 引用和日夜模式，换歌后面板一直停在上首歌的底色。
 - **贴底材质复用**：不再每次重刷都 addView 一层新的，避免连切几首叠好几层。
 - 取不到封面时仍退回原来的灰渐变，不影响 1.2.x 以来的观感。
-
-> 1.4.0 预留给 Apple Music 新版（7.1.x）适配：重做横屏入口的挂载逻辑，跟进 actionsheet 类被删与 `BottomSheetBehavior.state` 字段改名。
 
 ## 内部迭代记录（版本号未对外发行）
 以下 1.4.x / 1.5.x 是开发期的内部编号，内容已并入 1.3.2，明细留在这里便于追溯。

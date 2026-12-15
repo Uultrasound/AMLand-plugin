@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -35,6 +36,14 @@ public class LandscapeCore {
     private static final int SHEET_COLLAPSED = 4;
     private static final int SHEET_EXPANDED = 3;
     private static final int SHEET_HIDDEN = 5;
+    /** Material BottomSheetBehavior.STATE_HALF_EXPANDED = 6。7.1.0 播完转场后会短暂停在 6，
+     *  以前只认 3，于是被当成「已经离开播放页」直接回竖屏，连带黑幕/relaunch 一顿操作。 */
+    private static final int SHEET_HALF_EXPANDED = 6;
+
+    /** 3 和 6 都算「人在播放页」。 */
+    static boolean isPlayerState(int st) {
+        return st == SHEET_EXPANDED || st == SHEET_HALF_EXPANDED;
+    }
     private static final String TAG = "AMLand";
     private static final boolean QUEUE_DOCK_ENABLED = false;
     /** iPad 方案：把播放页宿主放宽到整屏（和 dock 互斥，先只留一个开着）。 */
@@ -48,6 +57,31 @@ public class LandscapeCore {
     private static final String TARGET_PKG = "com.apple.android.music";
     private static Activity sActivity;
     private static Context sAppCtx;
+    /** 1.6.30：崩溃兜底（把异常堆栈落到 Download/amland/crash-*.log）只装一次。 */
+    private static volatile boolean sCrashRecorderOn = false;
+    /** 1.6.31：我们自己造的预热 fragment 清单（含已经被 drop、但事务没收拾干净仍留在 FM 里的那些）。
+     *  复用分支必须跳过它们：它们只有 qxf 推过来的历史记录，没有「队列 / 继续播放」，
+     *  被当成原生实例复用就会退化成「只剩历史记录」。 */
+    private static final java.util.ArrayList<java.lang.ref.WeakReference<Object>> sSyntheticFrags =
+            new java.util.ArrayList<>();
+    /** 1.6.31：开关计数，只用于日志对号。 */
+    private static int sIpqSeq = 0;
+    /** 1.6.40：本次打开已经重建过几次队列（退化时自动重建，最多 2 次）。 */
+    private static int sIpqRepairs = 0;
+    /** 1.6.32：detach 期间「谁删了兄弟视图」的探针。 */
+    private static volatile boolean sDetachWatchOn = false;
+    private static volatile long sDestroyAtMs = -1L;
+    private static java.lang.reflect.Field sFldChildren;
+    private static java.lang.reflect.Field sFldCount;
+    /** 1.6.33：dispatchDetachedFromWindow 的嵌套深度。 */
+    private static int sDetachDepth = 0;
+    /** 1.6.34：此刻正在遍历子视图的容器（用于判定“同步删除会踩空”）。 */
+    private static final java.util.ArrayList<android.view.ViewGroup> sDetachGroups =
+            new java.util.ArrayList<>();
+    /** 1.6.36：detach 冻结期间保存的 {ViewGroup, View[], 原计数}。 */
+    private static final java.util.ArrayList<Object[]> sDetachSnaps = new java.util.ArrayList<>();
+    /** 1.6.36：打印冻结日志（排查期true，稳定后可关）。 */
+    private static boolean sLogDetach = false;
     private static Object sBeh;
     private static Handler sHandler;
     private static long sLandscapeAtMs;
@@ -69,6 +103,14 @@ public class LandscapeCore {
     private static int sRotationCoverColor;
     private static boolean sRotationCoverArmed;
     private static long sRotationCoverAtMs;
+    /** 1.5.0：进入横屏的短状态，只有这段时间才强行锁横屏，其余放行 AM 自己的请求。 */
+    static boolean sEntering;
+    static long sEnterAtMs;
+    /** 1.5.3：最近一次 Activity.onCreate 的时刻。转屏重建期间 sheet 会先报一次 4，用它把这阵子的 4 忽略掉。 */
+    static long sLastCreateMs;
+    // 1.5.0：非 final（不是编译期常量），用来整体关掉帧探针/黑幕又保留旧代码
+    static boolean sProbeOff = true;
+    static boolean sCurtainOff = false; // 1.5.4：黑幕重新打开（转屏时需要它接住那一帧）
     private static WeakReference<View> sRotationCoverOverlayRef = new WeakReference<>(null);
     /** 1.3.1：横屏回竖屏复用同一套纯黑幕；sWant 此时已经是 false，需要单独记住。 */
     private static boolean sReturnTransition;
@@ -82,10 +124,22 @@ public class LandscapeCore {
     private static android.graphics.drawable.Drawable.ConstantState sFrostState;
     private static String sFrostStateKey = "";
     private static String sFrostApplyKey = "";
+    /** 1.6.43：面板开着时的轻量轮询——盯封面 drawable 的换代，换歌就立刻换材质。 */
+    private static Runnable sFrostPollRunnable;
+    private static int sFrostSrcId = Integer.MIN_VALUE;
+    private static long sFrostPendingAt = 0;
+    /** 1.6.44：正在把 RecyclerView 从预热容器搬进侧栏。窗口期内屏蔽它的 onDetachedFromWindow。 */
+    private static volatile boolean sIpqMovingRv = false;
+    private static boolean sRvShieldInstalled = false;
+    /** 1.6.47：横屏里发现 AM 还停在 QUEUE pane（切后台转竖屏再转回来就会这样），纠回 SONG。 */
+    private static long sPaneGuardAt = 0;
+    private static int sPaneGuardTries = 0;
     private static long sFrostApplyAtMs;
     private static boolean sRestoring = false;
     private static boolean sWatching = false;
     private static boolean sInFg = false;
+    // 1.6.51：onPause 已到但 onStop 还没到的这段时间，算子已经"在后台"了
+    private static volatile boolean sPaused = false;
     private static boolean sArmed = false;
     private static int sOutStreak = 0;
     // 从后台回到前台后的宽限窗口：先等界面重建完，再严格判断「是否仍停在播放页」
@@ -120,6 +174,347 @@ public class LandscapeCore {
         sOriginalCount = -1;
     }
 
+    /**
+     * 1.6.30：装一个 UncaughtExceptionHandler，闪退时把堆栈和我们自己的状态一起写进
+     * Download/amland/crash-*.log，再把异常交回上一个 handler。
+     * 之所以要这个：真机 adb 掉线抓不到 logcat，而「横屏从菜单切回竖屏就闪退」到底崩在谁家，
+     * 只有拿到栈才能定论——栈里有 io.github.uultrasound.amland 的帧才是我们的锅。
+     */
+    private static void installCrashRecorder() {
+        if (sCrashRecorderOn) return;
+        sCrashRecorderOn = true;
+        try {
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                @Override
+                public void uncaughtException(Thread t, Throwable e) {
+                    try {
+                        AmLog.e(TAG, "UNCAUGHT thread=" + (t == null ? "?" : t.getName())
+                                + " state:" + stateSnapshot(), e);
+                        String path = AmLog.exportCrash(sAppCtx);
+                        android.util.Log.e(TAG, "crash log written -> " + path);
+                    } catch (Throwable ignored) {
+                        // 崩溃路径里不允许再抛
+                    }
+                    if (prev != null) prev.uncaughtException(t, e);
+                }
+            });
+            AmLog.i(TAG, "crash recorder installed prev=" + prev);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "crash recorder install FAILED", t);
+        }
+    }
+
+    /** 崩溃时打一行状态，便于事后判断「崩在什么阶段」。 */
+    private static String stateSnapshot() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(" want=").append(sWant)
+                .append(" applied=").append(sAppliedLandscape)
+                .append(" ipqOn=").append(sIpqOn)
+                .append(" entering=").append(sEntering)
+                .append(" restoring=").append(sRestoring)
+                .append(" returnTransition=").append(sReturnTransition);
+        try {
+            Activity a = sActivity;
+            if (a != null) {
+                sb.append(" act=").append(a.getClass().getSimpleName())
+                        .append(" req=").append(a.getRequestedOrientation())
+                        .append(" cfgOri=").append(a.getResources().getConfiguration().orientation)
+                        .append(" finishing=").append(a.isFinishing());
+                if (Build.VERSION.SDK_INT >= 17) sb.append(" destroyed=").append(a.isDestroyed());
+            }
+        } catch (Throwable ignored) {
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 1.6.32：抓「横转竖闪退」的元凶。
+     * 崩溃是 ViewGroup.dispatchDetachedFromWindow 循环里踩到 null 子视图（NPE）。
+     * 唯一能造成空洞的写法：某个子视图在 onDetachedFromWindow 里把「同一个父容器里的兄弟」删了。
+     * 这里在 Activity.onDestroy 前后开一个时间窗，把窗口内的 removeView/removeViewAt/removeAllViews
+     * 连同调用栈一起打出来——谁删的、删的谁，一目了然。
+     */
+    /**
+     * 1.6.44：RecyclerView 被搬进侧栏时会走 onDetachedFromWindow，它内部要把 scrap 视图回收一遍；
+     * 但这时列表刚好在 rebind（预热 fragment 的 items=3 刚绑完），回收撞上"还挂着的视图"，
+     * 抛 IllegalArgumentException: Scrapped or attached views may not be recycled，
+     * 整个 ipqAttach 直接失败 —— 面板只剩标题条、一首歌都没有。
+     * 我们不关心它那次回收（视图马上要换父容器重新 layout），只在搬移窗口里跳过它。
+     */
+    private static void installRvDetachShield() {
+        if (sRvShieldInstalled) return;
+        sRvShieldInstalled = true;
+        try {
+            Class<?> rvCls = XposedHelpers.findClass("androidx.recyclerview.widget.RecyclerView",
+                    LandscapeCore.class.getClassLoader());
+            XposedHelpers.findAndHookMethod(rvCls, "onDetachedFromWindow", new XC_MethodHook() {
+                // 1.6.49：before 里的 setResult 在 AM++ 的 SDK 下不生效（结果只能在 after 写回），
+                // 所以改成"让它抛，抛完在 after 把异常吞掉"。after 里 setResult 会走
+                // call.returnResult(null)，SDK 同时把 throwable 清成 null，这次 detach 才算真正作废。
+                protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                    Throwable t = p.getThrowable();
+                    if (t == null) return;
+                    String msg = String.valueOf(t.getMessage());
+                    if (!(t instanceof IllegalArgumentException) || !msg.contains("Scrapped")) return;
+                    AmLog.i(TAG, "rv: detach throwable swallowed (moving=" + sIpqMovingRv + ")");
+                    p.setResult(null);
+                }
+            });
+            AmLog.i(TAG, "rv detach shield installed");
+        } catch (Throwable t) {
+            AmLog.i(TAG, "rv detach shield install failed " + t);
+        }
+    }
+
+    private static void installDetachWatcher() {
+        if (sDetachWatchOn) return;
+        sDetachWatchOn = true;
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+                protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                    sDestroyAtMs = SystemClock.uptimeMillis();
+                    try {
+                        Activity a = (Activity) p.thisObject;
+                        AmLog.i(TAG, "watcher: onDestroy begin "
+                                + (a == null ? "?" : a.getClass().getSimpleName()));
+                    } catch (Throwable ignore) {
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            AmLog.e(TAG, "watcher: hook onDestroy FAILED", t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeView",
+                    android.view.View.class, new XC_MethodHook() {
+                        protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            Object child = p.args == null || p.args.length == 0 ? null : p.args[0];
+                            logRemoval(p.thisObject, child, "removeView");
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeViewAt",
+                    Integer.TYPE, new XC_MethodHook() {
+                        protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            int idx = ((Integer) p.args[0]).intValue();
+                            Object child = null;
+                            try {
+                                if (p.thisObject instanceof android.view.ViewGroup) {
+                                    child = ((android.view.ViewGroup) p.thisObject).getChildAt(idx);
+                                }
+                            } catch (Throwable ignore) {
+                            }
+                            logRemoval(p.thisObject, child, "removeViewAt(" + idx + ")");
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeAllViews",
+                    new XC_MethodHook() {
+                        protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            logRemoval(p.thisObject, null, "removeAllViews");
+                        }
+                    });
+            AmLog.i(TAG, "watcher: ViewGroup removal hooks installed");
+            // 1.6.36：不再指望“拦住谁”。框架的遍历是
+            //   final View[] children = mChildren; count = mChildrenCount;
+            //   for (i<count) children[i].dispatchDetachedFromWindow();
+            // 只要遍历中有任何一条我们挂不上钩的私有路径删了子视图，children[i] 就会变成 null。
+            // 做法：遍历开始时把子视图快照出来，把 mChildrenCount 临时置 0（框架的循环于是空转），
+            // 由我们自己按快照逐个 detach；结束时还原计数。数组不再被并发改写，空位无从产生。
+            XposedHelpers.findAndHookMethod(android.view.ViewGroup.class,
+                    "dispatchDetachedFromWindow", new XC_MethodHook() {
+                        protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            sDetachDepth++;
+                            try {
+                                if (!(p.thisObject instanceof android.view.ViewGroup)) return;
+                                final android.view.ViewGroup vg =
+                                        (android.view.ViewGroup) p.thisObject;
+                                sDetachGroups.add(vg);
+                                sanitizeHoles(vg, "dispatch");
+                                int n = vg.getChildCount();
+                                if (n <= 0) return;
+                                View[] snap = new View[n];
+                                for (int i = 0; i < n; i++) snap[i] = vg.getChildAt(i);
+                                sDetachSnaps.add(new Object[]{vg, snap, Integer.valueOf(n)});
+                                setChildCount(vg, 0);
+                                int dispatched = 0;
+                                for (int i = 0; i < snap.length; i++) {
+                                    View c = snap[i];
+                                    if (c == null || !c.isAttachedToWindow()) continue;
+                                    try {
+                                        XposedHelpers.callMethod(c, "dispatchDetachedFromWindow");
+                                        dispatched++;
+                                    } catch (Throwable t) {
+                                        AmLog.i(TAG, "detach: child threw "
+                                                + c.getClass().getName()
+                                                + " " + t.getClass().getSimpleName());
+                                    }
+                                }
+                                if (sLogDetach) {
+                                    AmLog.i(TAG, "detach: frozen " + vg.getClass().getSimpleName()
+                                            + "#" + Integer.toHexString(System.identityHashCode(vg))
+                                            + " kids=" + n + " dispatched=" + dispatched);
+                                }
+                            } catch (Throwable t) {
+                                AmLog.i(TAG, "detach: freeze failed " + t);
+                            }
+                        }
+
+                        protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            if (sDetachDepth > 0) sDetachDepth--;
+                            try {
+                                int n = sDetachGroups.size();
+                                if (n > 0) sDetachGroups.remove(n - 1);
+                            } catch (Throwable ignore) {
+                            }
+                            try {
+                                int n = sDetachSnaps.size();
+                                if (n > 0) {
+                                    Object[] e = sDetachSnaps.remove(n - 1);
+                                    setChildCount((android.view.ViewGroup) e[0],
+                                            ((Integer) e[2]).intValue());
+                                }
+                            } catch (Throwable ignore) {
+                            }
+                        }
+                    });
+            AmLog.i(TAG, "watcher: detach freeze installed");
+        } catch (Throwable t) {
+            AmLog.e(TAG, "watcher: hook ViewGroup removal FAILED", t);
+        }
+        // 兜底：销毁前扫一遍树，把已经存在的「空洞」找出来并压实，避免它再炸。
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+                protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                    try {
+                        Activity a = (Activity) p.thisObject;
+                        // 1.6.37：先把我们自己造的预热 fragment 从 FM 里撤掉，再让它销毁。
+                        dropPrewarmFragment();
+                        View d = a == null || a.getWindow() == null ? null : a.getWindow().getDecorView();
+                        if (d instanceof ViewGroup) scanHoles((ViewGroup) d, "onDestroy");
+                    } catch (Throwable ignore) {
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            AmLog.e(TAG, "watcher: hook hole scan FAILED", t);
+        }
+    }
+
+    /** 1.6.36：安全地写 mChildrenCount（超过数组长度时截断）。 */
+    private static void setChildCount(android.view.ViewGroup vg, int n) {
+        View[] arr = null;
+        try {
+            arr = (View[]) XposedHelpers.getObjectField(vg, "mChildren");
+        } catch (Throwable t) {
+            try {
+                if (sFldChildren == null) {
+                    sFldChildren = android.view.ViewGroup.class.getDeclaredField("mChildren");
+                    sFldChildren.setAccessible(true);
+                }
+                arr = (View[]) sFldChildren.get(vg);
+            } catch (Throwable t2) {
+                AmLog.i(TAG, "detach: mChildren unreadable " + t2);
+                return;
+            }
+        }
+        if (n < 0) n = 0;
+        if (arr != null && n > arr.length) n = arr.length;
+        try {
+            XposedHelpers.setIntField(vg, "mChildrenCount", n);
+        } catch (Throwable t) {
+            try {
+                if (sFldCount == null) {
+                    sFldCount = android.view.ViewGroup.class.getDeclaredField("mChildrenCount");
+                    sFldCount.setAccessible(true);
+                }
+                sFldCount.setInt(vg, n);
+            } catch (Throwable t2) {
+                AmLog.i(TAG, "detach: mChildrenCount unwritable " + t2);
+            }
+        }
+    }
+
+    /** 只在销毁时间窗内打，避免平时刷屏。 */
+    private static void logRemoval(Object parent, Object child, String how) {
+        if (sDetachDepth <= 0) return;
+        long now = SystemClock.uptimeMillis();
+        long since = sDestroyAtMs < 0 ? Long.MAX_VALUE : now - sDestroyAtMs;
+        try {
+            String pc = parent == null ? "?" : parent.getClass().getName();
+            String cc = child == null ? "-" : child.getClass().getName()
+                    + (child instanceof View
+                    ? "#" + Integer.toHexString(System.identityHashCode(child)) : "");
+            // 1.6.33：sDetachDepth > 0 说明这次删除发生在 dispatchDetachedFromWindow 的遍历里，
+            // 那就是 NPE 的成因（数组前移、循环仍按旧 count 跑）。
+            AmLog.i(TAG, "watcher: " + how + " parent=" + pc + " child=" + cc
+                    + " t=" + since + "ms detachDepth=" + sDetachDepth
+                    + (sDetachDepth > 0 ? "  <<< REMOVE-DURING-DETACH" : "")
+                    + "\n" + callerFrames(12));
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** 只留真正调用方的帧：把自己和插件运行时的帧都剔掉。 */
+    private static String callerFrames(int depth) {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (StackTraceElement e : new Throwable().getStackTrace()) {
+            String c = e.getClassName();
+            if (c.startsWith("io.github.uultrasound.amland.plugin")) continue;
+            if (c.startsWith("dev.amenhancer.plugin.runtime.Plugin")) continue;
+            if (c.startsWith("de.robv") || c.startsWith("java.lang.reflect")) continue;
+            sb.append("  at ").append(c).append('#').append(e.getMethodName())
+                    .append(':').append(e.getLineNumber()).append('\n');
+            if (++n >= depth) break;
+        }
+        return sb.toString();
+    }
+
+    /** 递归检查并压实 null 空洞（正常情况不会有，出现就说明有人绕过了 ViewGroup 的记账）。 */
+    private static void scanHoles(ViewGroup vg, String why) {
+        if (vg == null) return;
+        sanitizeHoles(vg, why);
+        int n = vg.getChildCount();
+        for (int i = 0; i < n; i++) {
+            View c = vg.getChildAt(i);
+            if (c instanceof ViewGroup) scanHoles((ViewGroup) c, why);
+        }
+    }
+
+    private static void sanitizeHoles(ViewGroup vg, String why) {
+        try {
+            if (sFldChildren == null) {
+                sFldChildren = android.view.ViewGroup.class.getDeclaredField("mChildren");
+                sFldChildren.setAccessible(true);
+                sFldCount = android.view.ViewGroup.class.getDeclaredField("mChildrenCount");
+                sFldCount.setAccessible(true);
+            }
+            View[] arr = (View[]) sFldChildren.get(vg);
+            int n = sFldCount == null ? 0 : sFldCount.getInt(vg);
+            if (arr == null || n <= 0 || n > arr.length) return;
+            int nulls = 0;
+            int first = -1;
+            for (int i = 0; i < n; i++) {
+                if (arr[i] == null) {
+                    nulls++;
+                    if (first < 0) first = i;
+                }
+            }
+            if (nulls == 0) return;
+            int w = 0;
+            for (int i = 0; i < n; i++) {
+                if (arr[i] != null) arr[w++] = arr[i];
+            }
+            for (int i = w; i < n; i++) arr[i] = null;
+            sFldCount.setInt(vg, w);
+            AmLog.i(TAG, "watcher: HOLE " + why + " parent=" + vg.getClass().getName()
+                    + " count=" + n + " nulls=" + nulls + " first=" + first
+                    + " -> compacted=" + w);
+        } catch (Throwable t) {
+            AmLog.i(TAG, "watcher: hole scan failed " + t);
+        }
+    }
+
     static void init(final String pkg, final ClassLoader classLoader) throws Exception {
         if (TARGET_PKG.equals(pkg)) {
             AmLog.i(TAG, "AMLand core loaded");
@@ -131,11 +526,14 @@ public class LandscapeCore {
             } catch (Throwable t) {
                 AmLog.e(TAG, "app context init FAILED", t);
             }
+            installCrashRecorder();
+            installDetachWatcher();
+            installRvDetachShield();
             startWatcher();
             try {
                 XposedHelpers.findAndHookMethod(Activity.class, "setRequestedOrientation", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.1
                     protected void beforeHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
-                        if (!LandscapeCore.sRestoring && LandscapeCore.sWant) {
+                        if (!LandscapeCore.sRestoring && LandscapeCore.sWant && LandscapeCore.wantKeepLandscape()) {
                             Object obj = methodHookParam.args[0];
                             if ((obj instanceof Integer) && ((Integer) obj).intValue() != LandscapeCore.LANDSCAPE) {
                                 AmLog.i(LandscapeCore.TAG, "req=" + obj + " -> " + LandscapeCore.LANDSCAPE + " (sWant)");
@@ -174,6 +572,7 @@ public class LandscapeCore {
                             return;
                         }
                         Activity unused = LandscapeCore.sActivity = activity;
+                        LandscapeCore.sLastCreateMs = SystemClock.uptimeMillis();
                         if (LandscapeCore.sAppCtx == null) {
                             Context unused2 = LandscapeCore.sAppCtx = activity.getApplicationContext();
                         }
@@ -193,6 +592,8 @@ public class LandscapeCore {
                                     android.content.res.Configuration cfg =
                                             a.getResources().getConfiguration();
                                     if (wantLang && LandscapeCore.sWant && LandscapeCore.mode()
+                                            && LandscapeCore.sEntering
+                                            && SystemClock.uptimeMillis() - LandscapeCore.sEnterAtMs < 3000L
                                             && (cfg.orientation
                                             != android.content.res.Configuration.ORIENTATION_LANDSCAPE
                                             || a.getRequestedOrientation() == LandscapeCore.PORTRAIT)) {
@@ -214,10 +615,43 @@ public class LandscapeCore {
                         Activity unused = LandscapeCore.sActivity = activity;
                         boolean wasFg = LandscapeCore.sInFg;
                         LandscapeCore.sInFg = true;
+                        LandscapeCore.sPaused = false;
                         if (!wasFg) {
                             LandscapeCore.sGrace = true;
                             LandscapeCore.sGraceAtMs = SystemClock.uptimeMillis();
                             AmLog.i(LandscapeCore.TAG, "back to foreground -> grace start");
+                            // 1.6.46：从后台回来时 AM 可能还停在 QUEUE pane（我们面板没开的时候
+                            // 那就是它原生队列露在右栏）。横屏模式下发现这种残留就切回播放页。
+                            final Activity act2 = activity;
+                            try {
+                                act2.getWindow().getDecorView().postDelayed(new Runnable() {
+                                    public void run() {
+                                        try {
+                                            if (!LandscapeCore.mode() || LandscapeCore.sIpqOn) return;
+                                            String pane = LandscapeCore.amppCurrentPaneName();
+                                            if ("SONG".equals(pane)) return;
+                                            AmLog.i(LandscapeCore.TAG,
+                                                    "resume: pane stuck at " + pane + " -> back to SONG");
+                                            LandscapeCore.ipqEnsureSongPane(Boolean.TRUE, "resume");
+                                        } catch (Throwable ignore5) {
+                                        }
+                                    }
+                                }, 700L);
+                                // 1.6.50：回来时如果横屏请求被系统/AM 抹掉了，重新按一次。
+                                act2.getWindow().getDecorView().postDelayed(new Runnable() {
+                                    public void run() {
+                                        try {
+                                            if (!LandscapeCore.sWant || !LandscapeCore.mode()) return;
+                                            if (act2.getRequestedOrientation() == LandscapeCore.LANDSCAPE) return;
+                                            AmLog.i(LandscapeCore.TAG, "resume: re-apply landscape (req="
+                                                    + act2.getRequestedOrientation() + ")");
+                                            LandscapeCore.setLandscape(act2);
+                                        } catch (Throwable ignore6) {
+                                        }
+                                    }
+                                }, 320L);
+                            } catch (Throwable ignore6) {
+                            }
                         }
                         if (LandscapeCore.sAppCtx == null) {
                             Context unused2 = LandscapeCore.sAppCtx = activity.getApplicationContext();
@@ -225,6 +659,16 @@ public class LandscapeCore {
                         // onCreate 时如果系统配置还没切到横屏，onResume 再兜一次遮罩。
                         LandscapeCore.maybeAttachRotationSnapshot(activity);
                         LandscapeCore.maybeAttachRotationCover(activity);
+                    }
+                }});
+                XposedHelpers.findAndHookMethod(Activity.class, "onPause", new Object[]{new XC_MethodHook() {
+                    protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
+                        Activity act = (Activity) methodHookParam.thisObject;
+                        if (act == null) return;
+                        LandscapeCore.sPaused = true;
+                        if (LandscapeCore.sWant) {
+                            AmLog.i(LandscapeCore.TAG, "onPause (keep landscape)");
+                        }
                     }
                 }});
                 XposedHelpers.findAndHookMethod(Activity.class, "onStop", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.4
@@ -245,22 +689,88 @@ public class LandscapeCore {
                             // 划到后台（进程还没死）：屏幕保持横屏，不转竖屏、关开关留到回前台再判。
                             // 回前台后由 tick 在宽限窗口内严格校验「是否仍停在播放页」：
                             //   还在播放页 -> 继续横屏；已经退回列表/收起 -> 才算离开，关开关并转竖屏。
-                            if (LandscapeCore.sWant && LandscapeCore.mode()) {
-                                AmLog.i(LandscapeCore.TAG, "app to background -> keep landscape (strict check on resume)");
+                            // 裸退（back 关掉 Activity / 被系统结束）时屏幕不能留在横屏，
+                            // 否则进程崩掉后桌面会跟着横着，看起来像插件把系统搞坏了。
+                            boolean finishing = false;
+                            try {
+                                finishing = activity.isFinishing();
+                            } catch (Throwable ignored) {
+                            }
+                            if (finishing) {
+                                AmLog.i(LandscapeCore.TAG, "activity finishing -> reset portrait before destroy");
+                                LandscapeCore.resetLyrics(activity);
+                                LandscapeCore.sArmed = false;
+                                LandscapeCore.sWant = false;
+                                LandscapeCore.sAppliedLandscape = false;
+                                LandscapeCore.clearRotationSnapshot();
+                                LandscapeCore.clearRotationCover();
+                                if (activity.getRequestedOrientation() != LandscapeCore.PORTRAIT) {
+                                    LandscapeCore.forcePortrait(activity);
+                                }
                                 return;
                             }
-                            LandscapeCore.resetLyrics(activity);
+                            // 1.5.1：裸退（home / back / 划掉）一律先回竖屏再走，不再“留到回前台再判”。
+                            // 留着横屏的后果：窗口还是 2772x1280，显示已经转回竖屏，
+                            // 系统只能按 1280/2772 把它缩到 591 高居中显示——
+                            // 也就是视频里那块“横屏播放页缩成一条、上下全黑、点不动”。
+                            if (LandscapeCore.sWant) {
+                                // 1.6.50：只要开关还开着，切后台就什么都不动——保持横屏请求、保持开关。
+                                // 以前这里对"面板没开"的情况会走下面那套裸退：关开关 + forcePortrait，
+                                // 于是切后台就转竖屏，回前台还是竖屏（用户 19:35 视频）。
+                                // 面板开着时多一步：把面板收起、右栏回播放页，回来不至于露出原生队列。
+                                if (LandscapeCore.sIpqOn) {
+                                    AmLog.i(LandscapeCore.TAG, "background with panel open -> "
+                                            + "close panel, keep landscape");
+                                    try {
+                                        LandscapeCore.closeIpq();
+                                    } catch (Throwable ignore3) {
+                                    }
+                                    try {
+                                        LandscapeCore.ipqEnsureSongPane(Boolean.TRUE, "bg");
+                                    } catch (Throwable ignore4) {
+                                    }
+                                } else {
+                                    AmLog.i(LandscapeCore.TAG, "background -> keep landscape (panel closed)");
+                                }
+                                return;
+                            }
+                            AmLog.i(LandscapeCore.TAG, "activity stopped -> reset portrait (bald exit, want="
+                                    + LandscapeCore.sWant + " mode=" + LandscapeCore.mode() + ")");
+                            LandscapeCore.sWant = false;
+                            LandscapeCore.sEntering = false;
+                            LandscapeCore.sAppliedLandscape = false;
                             LandscapeCore.sArmed = false;
-                            boolean unused = LandscapeCore.sWant = false;
+                            LandscapeCore.sOutStreak = 0;
+                            LandscapeCore.sMissingFrames = 0;
+                            LandscapeCore.sHoldUntilMs = 0L;
+                            LandscapeCore.sSheetKnown = false;
+                            LandscapeCore.sSheetState = 0;
                             if (LandscapeCore.mode()) {
                                 LandscapeCore.setMode(false);
-                                AmLog.i(LandscapeCore.TAG, "one-shot switch off (app to background)");
+                                AmLog.i(LandscapeCore.TAG, "bald exit -> switch off");
                             }
+                            LandscapeCore.clearRotationSnapshot();
+                            LandscapeCore.clearRotationCover();
+                            LandscapeCore.resetLyrics(activity);
+                            try {
+                                LandscapeCore.restoreQueuePanel();
+                            } catch (Throwable ignored2) {
+                            }
+                            // 1.5.0：进后台不再自动关开关。开关只认用户点击，
+                            // 否则一进后台开关就变「已关闭」，再回前台状态全乱。
                             if (activity.getRequestedOrientation() != LandscapeCore.PORTRAIT) {
                                 AmLog.i(LandscapeCore.TAG, "activity stopped -> reset portrait");
                                 LandscapeCore.forcePortrait(activity);
                             }
                             return;
+                        }
+                        if (z) {
+                            // 1.6.54：配置变更（转屏）会把 Activity 拆掉重建，预热的实例已经没用了，
+                            // 立刻把引用清掉，别让它被下一次打开当成"就绪"去 addView。
+                            try {
+                                LandscapeCore.purgeDeadPrewarm("config-change");
+                            } catch (Throwable ignore7) {
+                            }
                         }
                         AmLog.i(LandscapeCore.TAG, "onStop skipped (changingConfig=" + z + " age=" + uptimeMillis + ")");
                     }
@@ -291,20 +801,40 @@ public class LandscapeCore {
             try {
                 XposedHelpers.findAndHookMethod(SHEET_CLASS, classLoader, "onViewCreated", new Object[]{View.class, Bundle.class, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.6
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
-                        int readState = LandscapeCore.readState(LandscapeCore.findBehavior(LandscapeCore.activityOf(methodHookParam.thisObject)));
-                        boolean z = readState == LandscapeCore.SHEET_EXPANDED || readState == -1;
-                        AmLog.i(LandscapeCore.TAG, "sheet shown state=" + readState + " mode=" + LandscapeCore.mode());
-                        if (z) {
-                            LandscapeCore.attachRow(methodHookParam.thisObject, (View) methodHookParam.args[0], classLoader);
-                        }
+                        LandscapeCore.onSheetViewReady(methodHookParam.thisObject, (View) methodHookParam.args[0], classLoader);
                     }
                 }});
                 AmLog.i(TAG, "hook action sheet OK");
             } catch (Throwable th4) {
-                AmLog.e(TAG, "hook action sheet FAILED", th4);
+                AmLog.e(TAG, "hook action sheet FAILED, trying Fragment fallback", th4);
+                // 7.1.x：ActionSheetDialogFragment 可能整类改名/搬家。挂基类 Fragment#onViewCreated，
+                // 用「类名含 ActionSheet」或「列表里是 CommonHeaderCollectionItem 行」两条结构特征筛。
+                try {
+                    XposedHelpers.findAndHookMethod("androidx.fragment.app.Fragment", classLoader, "onViewCreated",
+                            new Object[]{View.class, Bundle.class, new XC_MethodHook() {
+                                protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
+                                    Object frag = methodHookParam.thisObject;
+                                    View root = (View) methodHookParam.args[0];
+                                    if (!LandscapeCore.looksLikeActionSheet(frag, root)) return;
+                                    AmLog.i(LandscapeCore.TAG, "sheet via Fragment fallback: " + frag.getClass().getName());
+                                    LandscapeCore.onSheetViewReady(frag, root, classLoader);
+                                }
+                            }});
+                    AmLog.i(TAG, "hook action sheet via Fragment fallback OK");
+                } catch (Throwable th4b) {
+                    AmLog.e(TAG, "hook action sheet fragment fallback FAILED", th4b);
+                }
             }
             try {
-                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemCount", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.7
+                Class<?> legacyDs = null;
+                try {
+                    legacyDs = XposedHelpers.findClass("com.apple.android.music.common.actionsheet.t", classLoader);
+                } catch (Throwable ignored) {
+                }
+                if (legacyDs == null) {
+                    AmLog.i(TAG, "legacy dataSource absent (7.1.0+), per-sheet hooks only");
+                } else {
+                XposedHelpers.findAndHookMethod(legacyDs, "getItemCount", new Object[]{new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.7
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         if (methodHookParam.thisObject != LandscapeCore.sSource || LandscapeCore.sRowItem == null) {
                             return;
@@ -319,7 +849,7 @@ public class LandscapeCore {
                         }
                     }
                 }});
-                XposedHelpers.findAndHookMethod("com.apple.android.music.common.actionsheet.t", classLoader, "getItemAtIndex", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.8
+                XposedHelpers.findAndHookMethod(legacyDs, "getItemAtIndex", new Object[]{Integer.TYPE, new XC_MethodHook() { // from class: io.github.uultrasound.amland.plugin.LandscapeCore.8
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam methodHookParam) throws Throwable {
                         if (methodHookParam.thisObject != LandscapeCore.sSource || LandscapeCore.sRowItem == null || LandscapeCore.sOriginalCount < 0) {
                             return;
@@ -331,16 +861,26 @@ public class LandscapeCore {
                         }
                     }
                 }});
-                AmLog.i(TAG, "hook dataSource OK");
+                sLegacyDsHooked = true;
+                AmLog.i(TAG, "hook dataSource OK (legacy)");
+                }
             } catch (Throwable th5) {
                 AmLog.e(TAG, "hook dataSource FAILED", th5);
             }
             // 点击漏斗：Apple 用行号索引自己的列表（不含我们注入的行），点最后一行会越界崩溃，
             // 这里直接接管点击，既避免崩溃又能立刻生效。
             try {
+                Class<?> funnelCls = null;
+                try {
+                    funnelCls = XposedHelpers.findClass("com.apple.android.music.common.actionsheet.e", classLoader);
+                } catch (Throwable ignored) {
+                }
                 final Class<?> civCls = XposedHelpers.findClass("com.apple.android.music.model.CollectionItemView", classLoader);
+                if (funnelCls == null) {
+                    AmLog.i(TAG, "legacy click funnel absent (7.1.0+), row click handled by view hook");
+                } else {
                 XposedHelpers.findAndHookMethod(
-                        XposedHelpers.findClass("com.apple.android.music.common.actionsheet.e", classLoader),
+                        funnelCls,
                         "z", new Object[]{Integer.TYPE, View.class, civCls, new XC_MethodHook() {
                             protected void beforeHookedMethod(XC_MethodHook.MethodHookParam param) throws Throwable {
                                 if (sRowItem == null) return;
@@ -370,7 +910,8 @@ public class LandscapeCore {
                                 toggle(frag, ctx);
                             }
                         }});
-                AmLog.i(TAG, "hook sheet click funnel OK");
+                AmLog.i(TAG, "hook sheet click funnel OK (legacy)");
+                }
             } catch (Throwable th6) {
                 AmLog.e(TAG, "hook sheet click funnel FAILED", th6);
             }
@@ -378,10 +919,18 @@ public class LandscapeCore {
     }
 
     /* JADX INFO: Access modifiers changed from: private */
+    /** 1.5.0：该不该强行保持横屏。
+     *  只在两种情况下接管：刚进横屏的 3s 窗口期；或播放页确实还开着（state 3/6）。
+     *  其余全部放行 AM 自己的 setRequestedOrientation，不再“每一枪都改”。 */
+    static boolean wantKeepLandscape() {
+        if (sEntering) return SystemClock.uptimeMillis() - sEnterAtMs < 3000L;
+        return isPlayerState(sSheetKnown ? sSheetState : -1);
+    }
+
     public static void onSheetCall(XC_MethodHook.MethodHookParam methodHookParam) {
         int intValue;
         Object obj = methodHookParam.thisObject;
-        if (obj == null || !obj.getClass().getName().endsWith("PlayerBottomSheetBehavior") || methodHookParam.args == null || methodHookParam.args.length != 1) {
+        if (obj == null || !isPlayerSheetBehavior(obj) || methodHookParam.args == null || methodHookParam.args.length != 1) {
             return;
         }
         Object obj2 = methodHookParam.args[0];
@@ -392,6 +941,7 @@ public class LandscapeCore {
             AmLog.i(TAG, "player sheet state=" + intValue + " mode=" + mode() + " want=" + sWant);
             if (intValue == SHEET_EXPANDED) {
                 sOutStreak = 0;
+                sEntering = false;
                 if (mode()) {
                     sWant = true;
                     if (activity != null) {
@@ -404,12 +954,31 @@ public class LandscapeCore {
                 return;
             }
             if (intValue == SHEET_COLLAPSED || intValue == SHEET_HIDDEN) {
+                long nowMs = SystemClock.uptimeMillis();
+                long age = nowMs - sEnterAtMs;
+                // 1.5.3：转屏重建期间 AM 会重建 sheet，重建时必然先报一次 4。
+                // 旧条件写的是 `sEntering || age < 3000`，而 sEntering 要等 leaveNow 才清，
+                // 等于转完横屏之后每次真收起也会被吞掉，最后只能等 tick 慢慢发现 —— 这就是“回正太慢”。
+                if (nowMs - sLastCreateMs < 1500L) {
+                    AmLog.i(TAG, "sheet closed ignored (just relaunched)");
+                    return;
+                }
+                if (sWant && sEntering && age < 2500L) {
+                    AmLog.i(TAG, "sheet closed ignored (entry grace age=" + age + ")");
+                    return;
+                }
+                if (bgLike()) {
+                    // 1.6.51：按 home 时 AM 会先把播放页 sheet 收起来（日志实录 state=2 -> state=4），
+                    // 以前就把这当成"用户离开播放页"，240ms 后确认、转竖屏——回到前台已经是竖的。
+                    AmLog.i(TAG, "sheet closed in background -> ignore (keep landscape)");
+                    return;
+                }
                 if (sWant || sAppliedLandscape) {
-                    AmLog.i(TAG, "player sheet closed -> reset portrait");
-                    sWant = false;
-                    if (activity != null) {
-                        forcePortrait(activity);
-                    }
+                    // 1.5.2：不再立刻回竖屏。转屏重建时 sheet 必然先报一次 4，
+                    // 立刻 forcePortrait 会和“刚转过来”打架，来回横竖。
+                    // 交给 scheduleLeave：420ms 后复查，回到 3/6 就取消。
+                    AmLog.i(TAG, "player sheet closed -> schedule leave (recheck)");
+                    scheduleLeave(intValue);
                 }
             }
         }
@@ -478,28 +1047,80 @@ public class LandscapeCore {
         return null;
     }
 
+    /** Material 的 BottomSheetBehavior 类；7.1.0 起状态字段会改名，类名比字段稳。 */
+    private static Class<?> sBsbCls;
+
+    private static Class<?> sheetBehaviorClass(ClassLoader cl) {
+        if (sBsbCls != null) return sBsbCls;
+        try {
+            sBsbCls = XposedHelpers.findClass(
+                    "com.google.android.material.bottomsheet.BottomSheetBehavior", cl);
+        } catch (Throwable t) {
+            sBsbCls = null;
+        }
+        return sBsbCls;
+    }
+
+    /** 是否任意一层父类叫 *BottomSheetBehavior / *SheetBehavior（不认 AM 自己的子类名）。 */
+    static boolean isSheetBehavior(Object o) {
+        if (o == null) return false;
+        Class<?> c0 = sheetBehaviorClass(o.getClass().getClassLoader());
+        if (c0 != null && c0.isInstance(o)) return true;
+        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+            String n = c.getName();
+            if (n.endsWith("BottomSheetBehavior") || n.endsWith("SheetBehavior")) return true;
+        }
+        return false;
+    }
+
+    /** 只认播放页那一个 behavior：AM 自己的 PlayerBottomSheetBehavior，或已缓存的那个实例。 */
+    static boolean isPlayerSheetBehavior(Object o) {
+        if (o == null) return false;
+        if (sBeh != null && sBeh == o) return true;
+        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+            String n = c.getName();
+            if (n.endsWith("PlayerBottomSheetBehavior") || n.endsWith("PlayerSheetBehavior")) return true;
+        }
+        return isSheetBehavior(o) && sBeh == null;
+    }
+
+    /** B 级锚点：BottomSheetBehavior#getState() 公共 API，字段改名也读得到。 */
+    private static boolean sApiDead;
+
+    static int stateViaApi(Object beh) {
+        if (beh == null || sApiDead) return -1;
+        try {
+            Object r = XposedHelpers.callMethod(beh, "getState");
+            if (r instanceof Integer) {
+                int v = ((Integer) r).intValue();
+                if (v >= 0 && v <= 6) return v;
+            }
+        } catch (Throwable t) {
+            // 7.1.0 上 getState 可能被 R8 改名，一次失败就别再逐帧反射
+            sApiDead = true;
+            AmLog.i(TAG, "getState unavailable: " + t);
+        }
+        return -1;
+    }
+
     /* JADX INFO: Access modifiers changed from: private */
     /** 带字段缓存的快速读状态，供逐帧调用。 */
     static int readStateFast(Object obj) {
         if (obj == null) return -1;
         try {
-            Class<?> cls = obj.getClass();
-            if (sStateField == null || sStateFieldOwner != cls) {
-                for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
-                    for (Field f : c.getDeclaredFields()) {
-                        if (f.getName().equals("n0") && f.getType() == Integer.TYPE) {
-                            f.setAccessible(true);
-                            sStateField = f;
-                            sStateFieldOwner = cls;
-                            break;
-                        }
-                    }
-                    if (sStateField != null) break;
+            int api = stateViaApi(obj);
+            if (api >= 0) return api;
+            // 7.1.0：字段名整体打乱，n0 已经不是 state（实测是 2772/1280 这种尺寸值）。
+            // setState 的实录状态最可靠，字段只在「值跟实录对得上」时才认。
+            if (sSheetKnown) return sSheetState;
+            if (sStateField != null) {
+                Object v = sStateField.get(obj);
+                if (v instanceof Integer) {
+                    int iv = ((Integer) v).intValue();
+                    if (iv >= 0 && iv <= 6) return iv;
                 }
             }
-            if (sStateField == null) return readState(obj);
-            Object v = sStateField.get(obj);
-            return v instanceof Integer ? ((Integer) v).intValue() : -1;
+            return -1;
         } catch (Throwable t) {
             return -1;
         }
@@ -528,6 +1149,10 @@ public class LandscapeCore {
 
     private static boolean frameProbe() {
         if (!sWant) return false;
+        if (sProbeOff) return false;
+        // 1.5.0：帧探针整体停用。7.1.0 转场动画里 sheet 会短暂报 1/2，旧逻辑把它当“已离开播放页”，
+        // 一判错就跑 forcePortrait + 挂黑幕，是黑屏和“转完立刻弹回竖屏”的主因。
+        // 离开播放页现在只由 onSheetCall 的单点判定（state 4/5）负责。
         // 每 3 帧采样一次（约 20～40Hz），延迟仍远小于收起动画时长，开销降到 1/3
         if ((sFrameSkip++ % 3) != 0) return true;
         Activity a = sActivity;
@@ -538,7 +1163,7 @@ public class LandscapeCore {
             beh = findBehavior(a);
         }
         int st = readStateFast(beh);
-        if (st == SHEET_EXPANDED) {
+        if (isPlayerState(st)) {
             sMissingFrames = 0;
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
@@ -556,58 +1181,37 @@ public class LandscapeCore {
     }
 
     public static int readState(Object obj) {
-        int intValue;
         if (obj == null) {
-            return -1;
+            return sSheetKnown ? sSheetState : -1;
         }
-        Class<?> cls = obj.getClass();
-        Class<?> cls2 = null;
-        while (true) {
-            int i = 0;
-            if (cls != null) {
-                if (cls.getName().endsWith("bottomsheet.BottomSheetBehavior")) {
-                    cls2 = cls;
+        int api = stateViaApi(obj);
+        if (api >= 0) {
+            return api;
+        }
+        // setState(int) 的实录状态：7.0.3 / 7.1.0 都准，字段名怎么改都不受影响
+        if (sSheetKnown) {
+            return sSheetState;
+        }
+        // 老版本（7.0.x）字段还叫 n0，值一定落在 0..6；越界说明这个 n0 已经不是状态了
+        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (f.getType() != Integer.TYPE || !"n0".equals(f.getName())) {
+                    continue;
                 }
-                Field[] declaredFields = cls.getDeclaredFields();
-                int length = declaredFields.length;
-                while (i < length) {
-                    Field field = declaredFields[i];
-                    if (field.getName().equals("n0") && field.getType() == Integer.TYPE) {
-                        try {
-                            field.setAccessible(true);
-                            Object obj2 = field.get(obj);
-                            if (obj2 instanceof Integer) {
-                                return ((Integer) obj2).intValue();
-                            }
-                            continue;
-                        } catch (Throwable th) {
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(obj);
+                    if (v instanceof Integer) {
+                        int iv = ((Integer) v).intValue();
+                        if (iv >= 0 && iv <= 6) {
+                            return iv;
                         }
                     }
-                    i++;
+                } catch (Throwable ignored) {
                 }
-                cls = cls.getSuperclass();
-            } else {
-                if (cls2 != null) {
-                    Field[] declaredFields2 = cls2.getDeclaredFields();
-                    int length2 = declaredFields2.length;
-                    while (i < length2) {
-                        Field field2 = declaredFields2[i];
-                        try {
-                            if (field2.getType() == Integer.TYPE) {
-                                field2.setAccessible(true);
-                                Object obj3 = field2.get(obj);
-                                if ((obj3 instanceof Integer) && (intValue = ((Integer) obj3).intValue()) >= 1 && intValue <= LANDSCAPE) {
-                                    return intValue;
-                                }
-                            }
-                        } catch (Throwable th2) {
-                        }
-                        i++;
-                    }
-                }
-                return -1;
             }
         }
+        return -1;
     }
 
     private static void startWatcher() {
@@ -785,7 +1389,12 @@ public class LandscapeCore {
         return amppApplyLyricsPresentation(false);
     }
 
+    private static boolean sAmppPaneApiDead = false;
+
     private static boolean amppApplyLyricsPresentation(boolean animate) {
+        // 1.6.2：AM++ 1.7.5 的 FragmentTabletDualPaneSession 没有 applyPanePresentation，
+        // 以前每次 tick 都抛一次 NoSuchMethodException，日志被刷成瀑布。失败一次就永久放弃这条路径。
+        if (sAmppPaneApiDead) return false;
         try {
             Class<?> c = Class.forName(
                     "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
@@ -833,7 +1442,12 @@ public class LandscapeCore {
                 return true;
             }
         } catch (Throwable t) {
-            AmLog.e(TAG, "ampp applyPanePresentation FAILED", t);
+            if (t instanceof NoSuchMethodException) {
+                sAmppPaneApiDead = true;
+                AmLog.i(TAG, "ampp applyPanePresentation absent (AM++ 1.7.5) -> disabled");
+            } else {
+                AmLog.e(TAG, "ampp applyPanePresentation FAILED", t);
+            }
         }
         return false;
     }
@@ -971,6 +1585,77 @@ public class LandscapeCore {
         return n;
     }
 
+    private static String sFragSig = "";
+    private static long sFragDumpAtMs = 0;
+
+    /** 每次 fragment 集合变化时打一次全景：类名 + 视图尺寸 + 队列 fragment 的字段。
+     *  用来抓「AM 自己竖屏打开队列」时的真实结构（混淆改了就能马上看出来）。 */
+    private static void watchFragments(Activity a) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sFragDumpAtMs < 300) return;
+        sFragDumpAtMs = now;
+        Object fm = findActivityFragmentManager(a);
+        if (fm == null) return;
+        StringBuilder sig = new StringBuilder();
+        StringBuilder out = new StringBuilder();
+        walkFm(fm, sig, out, 0);
+        String sg = sig.toString();
+        if (sg.equals(sFragSig)) return;
+        sFragSig = sg;
+        AmLog.i(TAG, "fragtree " + out);
+    }
+
+    private static void walkFm(Object fm, StringBuilder sig, StringBuilder out, int depth) {
+        if (fm == null || depth > 2) return;
+        java.util.List<?> list = findFragmentList(fm);
+        if (list == null) return;
+        for (Object f : list) {
+            if (f == null) continue;
+            String cn = f.getClass().getName();
+            String simple = cn.substring(cn.lastIndexOf('.') + 1);
+            View v = fragViewOf(f);
+            sig.append(simple).append(v == null ? "-" : "v");
+            out.append(depth == 0 ? "" : "  ").append(simple)
+               .append('(').append(v == null ? "noView"
+                       : (v.getWidth() + "x" + v.getHeight())).append(')');
+            if (cn.contains("Queue")) {
+                out.append("{").append(fieldSummary(f)).append("}");
+                if (v != null) out.append("{ids:").append(treeSummary(v)).append("}");
+            }
+            out.append(' ');
+            Object childFm = null;
+            for (Method m : allMethods(f.getClass())) {
+                if (m.getParameterTypes().length != 0) continue;
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                if (!m.getReturnType().getName().startsWith("androidx.fragment.")) continue;
+                try { m.setAccessible(true); childFm = m.invoke(f); } catch (Throwable ignore) {}
+                if (childFm != null) break;
+            }
+            if (childFm != null) {
+                out.append("[").append(simple).append(":");
+                walkFm(childFm, sig, out, depth + 1);
+                out.append("] ");
+            }
+        }
+    }
+
+    private static String fieldSummary(Object o) {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (Class<?> k = o.getClass(); k != null && k != Object.class && n < 14; k = k.getSuperclass()) {
+            for (java.lang.reflect.Field f : k.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (n++ >= 14) break;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(o);
+                    sb.append(f.getName()).append(':').append(v == null ? "null" : "ok").append(' ');
+                } catch (Throwable ignore) {}
+            }
+        }
+        return sb.toString();
+    }
+
     private static void uiTweak(Activity a) {
         try {
             boolean land = a.getResources().getConfiguration().orientation
@@ -1002,46 +1687,179 @@ public class LandscapeCore {
             rc.getLocationInWindow(rl);
             int[] al = new int[2];
             art.getLocationInWindow(al);
-            int topPad = Math.max(0, al[1] - rl[1]);
-            int rcBottom = rl[1] + rc.getHeight();
+            // 1.6.1：getLocationInWindow 已经把 translationY 算进去了。上一帧我们平移过 -dy，
+            // 再拿它当基准，每帧都会自我叠加，band 一路往上爬。先把平移加回去。
+            int baseTop = rl[1] - Math.round(rc.getTranslationY());
+            int topPad = Math.max(0, al[1] - baseTop);
+            int rcBottom = baseTop + rc.getHeight();
 
             View tr = sWTr == null ? null : sWTr.get();
             if (tr == null) {
                 tr = findTranslate(a);
                 if (tr != null) sWTr = new java.lang.ref.WeakReference<View>(tr);
             }
-            int decH = a.getWindow().getDecorView().getHeight();
+            View decor = a.getWindow().getDecorView();
+            int decH = decor.getHeight();
+            int decW = decor.getWidth();
             int botPad = (int) (decH * 0.186f);
+            // 1.3.3：底界优先量右下那排按钮的实际顶边。宿主不画翻译键时（tr=false），18.6% 这个
+            // 默认值会把视口下沿压进最后一行歌词里，只露出字的顶横，看着像一道断线。
+            int btnTop = lyricBottomTop(a, decW, decH);
+            if (btnTop > 0) {
+                int padBtn = rcBottom - btnTop + dp(3);
+                if (padBtn > 0 && padBtn < decH * 0.47f) botPad = padBtn;
+            }
             if (tr != null) {
                 int[] tl = new int[2];
                 tr.getLocationInWindow(tl);
                 int bp = Math.max(0, rcBottom - tl[1]);
-                // 弹层/动画过程中控件可能量到错位的值，越界就退回默认下界
-                if (bp > 0 && bp < decH * 0.47f) botPad = bp;
+                // 弹层/动画过程中控件可能量到错位的值，越界就退回默认下界；翻译键在按钮排上方，取更保守的那个
+                if (bp > 0 && bp < decH * 0.47f && bp > botPad) botPad = bp;
             }
 
             int target = al[1] + (int) (decH * 0.234f);
             int dy = rc.getHeight() / 2 - target;
             if (dy < 0) dy = 0;
 
-            if (Math.abs(rc.getTranslationY() + dy) > 1f || !sLyricApplied) {
+            // 视口上沿 = 封面顶边，下沿 = 底部控制块顶边 - 3dp。
+            // 注意坐标：clipBounds 用的是「控件自身坐标系」，而 rc 整体还平移了 -dy，
+            // 所以控件内 y 对应到窗口是 rl[1] - dy + y。
+            // 上沿曾经写成 dy + topPad - rl[1]，多减了一个 rl[1]（歌词列的窗口 y），
+            // 结果上沿落在 al[1] - rl[1]，比封面顶边高出 rl[1] 像素 —— 这就是「上沿不按规则」。
+            int clipTop = dy + topPad;
+            int clipBot = dy + (rcBottom - botPad) - baseTop;
+            if (clipBot - clipTop < decH * 0.31f) {
+                clipBot = dy + (rcBottom - (int) (decH * 0.186f)) - baseTop;
+            }
+            if (!lyricClipMatches(rc, clipTop, clipBot, dy)) {
                 if (rc instanceof ViewGroup) ((ViewGroup) rc).setClipToPadding(false);
                 rc.setPadding(0, 0, 0, 0);
                 rc.setTranslationY(-dy);
-                int clipTop = dy + topPad - rl[1];
-                int clipBot = dy + (rcBottom - botPad) - rl[1];
-                if (clipBot - clipTop < decH * 0.31f) {
-                    // 量到异常几何（弹层/重建中），退回「到翻译键默认高度」的视口
-                    clipBot = dy + (rcBottom - (int) (decH * 0.186f)) - rl[1];
-                }
                 rc.setClipBounds(new android.graphics.Rect(0, clipTop, rc.getWidth(), clipBot));
                 sLyricApplied = true;
                 AmLog.i(TAG, "lyrics anchor shift=" + dy + " target=" + target
-                        + " clipTop=" + clipTop + " clipBot=" + clipBot + " tr=" + (tr != null));
+                        + " clipTop=" + clipTop + " clipBot=" + clipBot
+                        + " topWindow=" + (baseTop + topPad)
+                        + " botWindow=" + (rcBottom - botPad)
+                        + " botPad=" + botPad + " artTop=" + al[1] + " tr=" + (tr != null));
             }
+            logLyricGeometry(a, rc, decH, rl, al, botPad, clipTop, clipBot);
         } catch (Throwable t) {
             AmLog.e(TAG, "uiTweak FAILED", t);
         }
+    }
+
+    private static boolean isDescendant(View v, View ancestor) {
+        android.view.ViewParent p = v.getParent();
+        while (p != null) {
+            if (p == ancestor) return true;
+            if (!(p instanceof View)) return false;
+            p = ((View) p).getParent();
+        }
+        return false;
+    }
+
+    /** 1.6.0：视口是否已经是我们算的那个。AM 7.1.0 自己会重排歌词列，
+     *  clipBounds 被冲掉时这里能发现并重新贴一次，而不是一直以为「已经设过了」。 */
+    private static boolean lyricClipMatches(View rc, int top, int bot, int dy) {
+        if (!sLyricApplied) return false;
+        if (Math.abs(rc.getTranslationY() + dy) > 1f) return false;
+        android.graphics.Rect b = rc.getClipBounds();
+        if (b == null) return false;
+        return Math.abs(b.top - top) <= 1 && Math.abs(b.bottom - bot) <= 1;
+    }
+
+    private static long sLastLyricGeomAt = 0L;
+
+    /** 1.6.0：横屏歌词几何一次性打点，用来核对「上下沿到底落在哪」。
+     *  字段对应 7.1.0 fragment_player_lyrics_sheet 的真实结构。 */
+    private static void logLyricGeometry(Activity a, View rc, int decH,
+            int[] rl, int[] al, int botPad, int clipTop, int clipBot) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastLyricGeomAt < 2500L) return;
+        sLastLyricGeomAt = now;
+        try {
+            StringBuilder sb = new StringBuilder("lyrics geom");
+            sb.append(" dec=").append(decH);
+            int baseTop = rl[1] - Math.round(rc.getTranslationY());
+            sb.append(" lyr[").append(baseTop).append('+').append(rc.getHeight())
+              .append(" ty=").append(Math.round(rc.getTranslationY())).append(']');
+            sb.append(" art[").append(al[1]).append(']');
+            sb.append(" band[").append(baseTop + clipTop)
+              .append(',').append(baseTop + clipBot).append(']');
+            String[] ids = {"recycler_view_gradients", "current_player_item", "controls",
+                    "player_controls", "vocal_ctrl", "tap_target_guideline"};
+            for (int i = 0; i < ids.length; i++) {
+                View v = id(a, ids[i]);
+                if (v == null) {
+                    sb.append(' ').append(ids[i]).append("=null");
+                    continue;
+                }
+                int[] l = new int[2];
+                v.getLocationInWindow(l);
+                sb.append(' ').append(ids[i]).append('[').append(l[1]).append('+')
+                  .append(v.getHeight()).append(']');
+            }
+            sb.append(" botPad=").append(botPad);
+            AmLog.i(TAG, sb.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 右下那排控件（查看完整歌词 / 队列 / 音量…）里最靠上的顶边，作为歌词视口的下界。 */
+    private static int lyricBottomTop(Activity a, int decW, int decH) {
+        long now = SystemClock.uptimeMillis();
+        if (sLyricBottomY > 0 && now - sLyricBottomAtMs < 800L) return sLyricBottomY;
+        int top = -1;
+        try {
+            // 7.1.0 的歌词页：底部控制块是 controls（FrameLayout, height_percent），
+            // 里面 include 了 player_controls。取它的顶边就是「右下那排按钮」的上界，
+            // 比遍历右下角所有可点控件稳定得多（旧写法量到 728/848/1065 三种值轮着来）。
+            // 横屏下 controls 是 0 尺寸（那是竖屏的底部块），有尺寸的是 player_controls。
+            View blk = id(a, "controls");
+            if (blk == null || blk.getHeight() == 0) blk = id(a, "player_controls");
+            if (blk != null && blk.isShown() && blk.getHeight() > 0) {
+                int[] l = new int[2];
+                blk.getLocationInWindow(l);
+                if (l[1] > decH * 0.40f) top = l[1];
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "lyricBottomTop(id) failed: " + t);
+        }
+        if (top > 0) {
+            sLyricBottomY = top;
+            sLyricBottomAtMs = now;
+            AmLog.i(TAG, "lyric bottom top(id)=" + top);
+            return top;
+        }
+        try {
+            View root = id(a, "player_root");
+            if (root instanceof ViewGroup) {
+                java.util.List<View> all = new java.util.ArrayList<View>();
+                collectViews(root, all);
+                int limit = Integer.MAX_VALUE;
+                View lyricRoot = id(a, "lyrics_main_content");
+                for (int i = 0; i < all.size(); i++) {
+                    View v = all.get(i);
+                    if (v == null || !v.isShown() || !v.isClickable() || v.getWidth() < dp(20)) continue;
+                    // 1.6.1：歌词行本身可点（点歌词跳转），以前被当成右下按钮，量到 728 把下沿压进歌词中间。
+                    if (lyricRoot != null && isDescendant(v, lyricRoot)) continue;
+                    int[] l = new int[2];
+                    v.getLocationInWindow(l);
+                    int cx = l[0] + v.getWidth() / 2;
+                    if (cx < decW * 0.55f) continue;
+                    if (l[1] < decH * 0.55f) continue;
+                    if (l[1] < limit) limit = l[1];
+                }
+                if (limit != Integer.MAX_VALUE) top = limit;
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "lyricBottomTop failed: " + t);
+        }
+        sLyricBottomY = top;
+        sLyricBottomAtMs = now;
+        AmLog.i(TAG, "lyric bottom top=" + top);
+        return top;
     }
 
     /** 横屏左栏比竖屏窄得多，「无损」徽标按原尺寸会顶到时间轴。
@@ -1279,6 +2097,9 @@ public class LandscapeCore {
     private static boolean sMatNight;
     /** 1.5.2：材质缓存对应的歌曲签名，换歌时据此重刷。 */
     private static String sMatKey = "";
+    /** 1.3.3：歌词视口下界（右下控件排顶边），800ms 内复用。 */
+    private static int sLyricBottomY = -1;
+    private static long sLyricBottomAtMs;
     private static long sMatProbeAt;
 
     /** 原生队列右栏的“苹果材质”：浅色暖灰半透明、深色炭灰半透明，
@@ -2679,6 +3500,14 @@ public class LandscapeCore {
     private static boolean sIpqPrewarmUsed;
     /** 预热还在加载时，先开我们的面板并等它，不要退回 AM QUEUE pane。 */
     private static boolean sIpqPrewarmWait;
+    /** 1.6.41：上一次真正建预热的时间，防止 tick 反复重建（1.6.40 的死循环）。 */
+    private static long sPrewarmBuiltAt = 0;
+    /** 1.6.41：正在执行 drop，防重入。 */
+    private static boolean sPrewarmDropping = false;
+    /** 1.6.55：本次拆除是否已经发过 OP_REMOVE 事务。发了就不再重复建事务，
+     *  否则 120ms 后才执行的异步 commit 会让「同一帧判失败 → 重建事务 → 对着已删的
+     *  fragment 再 doAddOp → 再抛异常」无限循环。 */
+    private static boolean sPrewarmDropIssued = false;
 
     /** 横屏稳定 1.2s 后在屏幕外把 AM 原生队列 fragment 先建好，让第一次点队列直接复用。
      *  预热视图打在 player_fragments_host 里并整体平移到屏幕外，alpha 0.01，
@@ -2690,20 +3519,23 @@ public class LandscapeCore {
         android.widget.FrameLayout root = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
         View rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
         boolean rootAlive = root != null && decor != null && attachedTo(root, decor);
-        boolean rvAlive = sPrewarmReady && rv != null && root != null && attachedTo(rv, root);
+        // 1.6.41：只认“还挂在当前 decor 里”。面板把列表搬进右栏之后，它早就不在
+        // 预热容器里了——以前这里按“必须挂在预热容器”判断，于是每次 tick 都误判成
+        // 尸体、删一遍、重建一遍，known 从 8 涨到 114，面板永远是空的。
+        boolean rvAlive = rv != null && decor != null && attachedTo(rv, decor);
         if (rvAlive) return;
         if (sPrewarmReady || sPrewarmRootRef != null) {
-            // 引用在、视图已经不在当前 decor 下：上一轮 Activity 重建留下的尸体，先清掉。
-            if (!rootAlive || sPrewarmReady) {
-                AmLog.i(TAG, "prewarm: stale state reset rootAlive=" + rootAlive
-                        + " ready=" + sPrewarmReady);
+            if (!rootAlive) {
+                AmLog.i(TAG, "prewarm: stale state reset rootAlive=false ready=" + sPrewarmReady);
                 dropPrewarmFragment();
                 sPrewarmFailed = false;
             } else {
-                // 预热正在当前 decor 里进行，等它长出来。
+                // 容器还在 decor 里：要么正在长，要么列表已经被面板借走。都不该动。
                 return;
             }
         }
+        // 冷却：两次真正重建至少隔 1.5s，避免任何路径把这里变成死循环。
+        if (SystemClock.uptimeMillis() - sPrewarmBuiltAt < 1500L) return;
         if (SystemClock.uptimeMillis() - sLandscapeAtMs < PREWARM_AFTER_LANDSCAPE_MS) return;
         prewarmQueue(a);
     }
@@ -2722,18 +3554,387 @@ public class LandscapeCore {
         return null;
     }
 
-    /** AM 的 MainActivity 不是 FragmentActivity，R8 把 getSupportFragmentManager 也删了；
-     *  但它内部仍是 androidx FragmentActivity：W(FragmentController).a(host).d(FragmentManager)。 */
+    /** 7.1.0 把整个 androidx.fragment 包都混淆了：Fragment 叫 g，FragmentManager /
+     *  FragmentTransaction 的类名和方法名全被抹掉，按名字反射一律 ClassNotFoundException
+     *  （1.6.2 的 findFragment(View) 就是这么死的）。改成按「形状」找：
+     *    Fragment 基类 = 队列 fragment 继承链上第一个 androidx.fragment.* 类；
+     *    FragmentTransaction = 带 add(int, Fragment, String) 的类；
+     *    FragmentManager = 有 0 参方法返回那个事务类的对象。
+     *  这样 7.0/7.1 换代也不会再因为改名而整条断掉。 */
+    private static Class<?> sFragBaseCls;
+    private static java.lang.ref.WeakReference<Object> sFmRef;
+
+    static Class<?> fragBaseClass(Activity a) {
+        if (sFragBaseCls != null) return sFragBaseCls;
+        if (a == null) return null;
+        try {
+            Class<?> c = Class.forName(
+                    "com.apple.android.music.player.fragment.NewPlayerQueueViewFragment",
+                    false, a.getClassLoader());
+            for (Class<?> k = c.getSuperclass(); k != null; k = k.getSuperclass()) {
+                if (k.getName().startsWith("androidx.fragment.")) {
+                    sFragBaseCls = k;
+                    AmLog.i(TAG, "frag base class = " + k.getName());
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "fragBaseClass failed: " + t);
+        }
+        return sFragBaseCls;
+    }
+
+    /** 把 PlayerMainFragment 上的播放门面按类型补到手动创建的 fragment 上。 */
+    private static int copyFacadeFields(Object parent, Object frag) {
+        if (parent == null || frag == null) return 0;
+        int n = 0;
+        for (Class<?> k = frag.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+            if (k.getName().startsWith("androidx.")) break;
+            for (Field f : k.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> t = f.getType();
+                if (t.isPrimitive() || t.isArray()) continue;
+                if (!t.getName().startsWith("com.apple.")) continue;
+                try {
+                    f.setAccessible(true);
+                    if (f.get(frag) != null) continue;
+                    Object v = findFieldOfType(parent, t);
+                    if (v != null) { f.set(frag, v); n++; }
+                } catch (Throwable ignore) {}
+            }
+        }
+        return n;
+    }
+
+    private static Object findFieldOfType(Object o, Class<?> type) {
+        for (Class<?> k = o.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+            for (Field f : k.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (f.getType() != type) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(o);
+                    if (v != null) return v;
+                } catch (Throwable ignore) {}
+            }
+        }
+        return null;
+    }
+
+    /** 造一个 FragmentTransaction：优先 androidx.fragment.app.a（BackStackRecord），
+     *  它的公开构造器参数就是 FragmentManager；找不到就按形状找「单参构造器能接受 FM」的类。 */
+    /** 提交事务。之前这里捡了「0 参返回 int」的第一个方法，实际命中的是 Object.hashCode()，
+     *  事务从来没提交过（所以 fragment 永远 view=null、容器永远空）。
+     *  优先用 BackStackRecord 的 (boolean)->int（commitInternal），退回非 Object 声明的 0 参 int。 */
+    private static String txOps(Object tx) {
+        if (tx == null) return "-";
+        try {
+            for (java.lang.reflect.Field f : tx.getClass().getDeclaredFields()) {
+                if (!java.util.List.class.isAssignableFrom(f.getType())
+                        && !f.getType().isArray()) continue;
+                f.setAccessible(true);
+                Object v = f.get(tx);
+                if (v instanceof java.util.Collection) return String.valueOf(((java.util.Collection<?>) v).size());
+                if (v != null && v.getClass().isArray()) return String.valueOf(java.lang.reflect.Array.getLength(v));
+            }
+        } catch (Throwable ignore) {}
+        return "?";
+    }
+
+    /**
+     * 1.6.55：R8 把 commitNow / commitNowAllowingStateLoss 也改成单字母了，
+     * 1.6.41 那个「名字以 commitNow 开头」的过滤条件永远匹配不到 —— 这就是
+     * 「prewarm: fragment still attached retry=2/1/0」一直在刷、预热 fragment 一直删不掉的原因。
+     * 现在只按形状找：0 参、返回 void（这个类里只有 commitNow 两个重载长这样）。
+     */
+    private static boolean commitTxNow(Object tx) {
+        if (tx == null) return false;
+        for (Method m : allMethods(tx.getClass())) {
+            if (m.getReturnType() != Void.TYPE) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            try {
+                m.setAccessible(true);
+                m.invoke(tx);
+                AmLog.i(TAG, "prewarm commitNow via " + m.getName() + "()");
+                return true;
+            } catch (Throwable t) {
+                Throwable c = t instanceof java.lang.reflect.InvocationTargetException
+                        ? ((java.lang.reflect.InvocationTargetException) t).getTargetException() : t;
+                AmLog.i(TAG, "prewarm commitNow " + m.getName() + " failed "
+                        + c.getClass().getSimpleName() + ": " + c.getMessage());
+            }
+        }
+        return false;
+    }
+
+    private static boolean commitTx(Object tx) {
+        if (tx == null) return false;
+        for (Method m : allMethods(tx.getClass())) {
+            if (m.getReturnType() != Integer.TYPE) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length != 1 || p[0] != Boolean.TYPE) continue;
+            try {
+                m.setAccessible(true);
+                m.invoke(tx, Boolean.FALSE);
+                AmLog.i(TAG, "prewarm commit via " + m.getName() + "(false)");
+                return true;
+            } catch (Throwable t) {
+                AmLog.i(TAG, "prewarm commit " + m.getName() + "(false) failed " + t);
+            }
+        }
+        for (Method m : allMethods(tx.getClass())) {
+            if (m.getReturnType() != Integer.TYPE) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            if ("hashCode".equals(m.getName())) continue;
+            try {
+                m.setAccessible(true);
+                m.invoke(tx);
+                AmLog.i(TAG, "prewarm commit via " + m.getName() + "()");
+                return true;
+            } catch (Throwable t) {
+                AmLog.i(TAG, "prewarm commit " + m.getName() + "() failed " + t);
+            }
+        }
+        return false;
+    }
+
+    private static Object newBackStackRecord(Object fm, Class<?> fragBase) {
+        if (fm == null) return null;
+        Class<?> fmCls = fm.getClass();
+        java.util.ArrayList<Class<?>> cands = new java.util.ArrayList<Class<?>>();
+        try {
+            cands.add(Class.forName("androidx.fragment.app.a", false, fmCls.getClassLoader()));
+        } catch (Throwable ignore) {}
+        try {
+            cands.add(Class.forName("androidx.fragment.app.u", false, fmCls.getClassLoader()));
+        } catch (Throwable ignore) {}
+        for (Class<?> txCls : cands) {
+            for (java.lang.reflect.Constructor<?> ctor : txCls.getDeclaredConstructors()) {
+                Class<?>[] ps = ctor.getParameterTypes();
+                if (ps.length != 1 || !ps[0].isAssignableFrom(fmCls)) continue;
+                try {
+                    ctor.setAccessible(true);
+                    Object tx = ctor.newInstance(fm);
+                    AmLog.i(TAG, "prewarm tx=" + txCls.getName() + " fm=" + fmCls.getName());
+                    return tx;
+                } catch (Throwable t) {
+                    AmLog.i(TAG, "tx ctor failed " + txCls.getName() + ": " + t);
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 继承链上的全部方法（含非 public）。7.1.0 里 FragmentTransaction.add 是包级可见的
+     *  e(I, Fragment, String)，getMethods() 根本看不到，这就是 1.6.3 扫不到 FM 的原因。 */
+    private static java.util.List<Method> allMethods(Class<?> c) {
+        java.util.ArrayList<Method> out = new java.util.ArrayList<Method>();
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+            for (Method m : k.getDeclaredMethods()) {
+                String key = m.getName() + "/" + java.util.Arrays.toString(m.getParameterTypes());
+                if (seen.add(key)) out.add(m);
+            }
+        }
+        try {
+            for (Method m : c.getMethods()) {
+                String key = m.getName() + "/" + java.util.Arrays.toString(m.getParameterTypes());
+                if (seen.add(key)) out.add(m);
+            }
+        } catch (Throwable ignore) {}
+        return out;
+    }
+
+    /** 事务类上的 add(int, fragment, String[, int]) */
+    private static Method txAddMethod(Class<?> tx, Class<?> frag) {
+        if (tx == null || frag == null) return null;
+        for (Method m : allMethods(tx)) {
+            Class<?>[] q = m.getParameterTypes();
+            if (q.length >= 3 && q.length <= 4 && q[0] == Integer.TYPE
+                    && frag.isAssignableFrom(q[1]) && q[2] == String.class) {
+                try { m.setAccessible(true); } catch (Throwable ignore) {}
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /** fm 类上返回事务对象的那个 0 参方法（= beginTransaction） */
+    private static Method beginTxMethod(Class<?> fmCls, Class<?> frag) {
+        if (fmCls == null || frag == null) return null;
+        for (Method m : allMethods(fmCls)) {
+            if (m.getParameterTypes().length != 0) continue;
+            Class<?> r = m.getReturnType();
+            if (r.isPrimitive() || r == Void.TYPE) continue;
+            if (txAddMethod(r, frag) != null) {
+                try { m.setAccessible(true); } catch (Throwable ignore) {}
+                return m;
+            }
+        }
+        return null;
+    }
+
     private static Object findActivityFragmentManager(Activity a) {
-        Object controller = getObjectFieldDeep(a, "W");
-        Object host = getObjectFieldDeep(controller, "a");
-        Object fm = getObjectFieldDeep(host, "d");
-        if (fm != null) return fm;
+        if (a == null) return null;
+        Class<?> frag = fragBaseClass(a);
+        if (frag == null) return null;
+        Object cached = sFmRef == null ? null : sFmRef.get();
+        if (cached != null && beginTxMethod(cached.getClass(), frag) != null) return cached;
+        Object found = scanForFragmentManager(a, frag);
+        if (found == null) found = fmFromDecorViews(a);
+        if (found != null) {
+            sFmRef = new java.lang.ref.WeakReference<Object>(found);
+            AmLog.i(TAG, "fm shape=" + found.getClass().getName());
+        }
+        return found;
+    }
+
+    /** 7.1.0 里 FragmentManager 是 androidx.fragment.app.m：它没有 beginTransaction 保留下来，
+     *  唯一稳定的形状是 findFragmentById —— (int) 返回 Fragment。 */
+    private static boolean isFragmentManager(Class<?> c, Class<?> frag) {
+        if (c == null || frag == null) return false;
+        if (!c.getName().startsWith("androidx.fragment.")) return false;
+        for (Method m : allMethods(c)) {
+            Class<?>[] q = m.getParameterTypes();
+            if (q.length == 1 && q[0] == Integer.TYPE && frag.isAssignableFrom(m.getReturnType())) return true;
+        }
+        return false;
+    }
+
+    /** 7.1.0 里 FM 不在被扫到的字段链上，但任何一个 Fragment 都能用 0 参方法直接吐出 FM。
+     *  所以先看对象自己有没有「0 参 → 返回 FragmentManager 类型」的方法。 */
+    private static Object fmFromAccessor(Object o) {
+        if (o == null || sFragBaseCls == null) return null;
+        Class<?> c = o.getClass();
+        for (Method m : allMethods(c)) {
+            if (m.getParameterTypes().length != 0) continue;
+            Class<?> r = m.getReturnType();
+            if (r.isPrimitive() || r == Void.TYPE) continue;
+            if (!isFragmentManager(r, sFragBaseCls)) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(o);
+                if (v != null) return v;
+            } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+
+    /** 从 Activity 出发按字段广度优先扫，找出 FragmentManager（type 只展开 androidx./com.apple.）。 */
+    private static Object scanForFragmentManager(Activity a, Class<?> frag) {
+        java.util.ArrayList<Object> layer = new java.util.ArrayList<Object>();
+        java.util.IdentityHashMap<Object, Object> seen = new java.util.IdentityHashMap<Object, Object>();
+        layer.add(a);
+        seen.put(a, a);
+        for (int depth = 0; depth < 5 && !layer.isEmpty(); depth++) {
+            java.util.ArrayList<Object> next = new java.util.ArrayList<Object>();
+            StringBuilder visited = new StringBuilder();
+            for (Object o : layer) {
+                if (o == null) continue;
+                Class<?> c = o.getClass();
+                if (visited.length() < 600) visited.append(c.getName()).append(',');
+                // 先问对象自己：有没有 0 参方法直接返回 FragmentManager
+                // （Fragment 的 getParentFragmentManager / Activity 的 getSupportFragmentManager）。
+                Object viaAcc = fmFromAccessor(o);
+                if (viaAcc != null) {
+                    AmLog.i(TAG, "fm via accessor on " + c.getSimpleName() + " depth=" + depth);
+                    return viaAcc;
+                }
+                if (isFragmentManager(c, frag)) {
+                    AmLog.i(TAG, "fm scan hit depth=" + depth + " " + c.getName());
+                    return o;
+                }
+                for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+                    for (Field f : k.getDeclaredFields()) {
+                        if (Modifier.isStatic(f.getModifiers())) continue;
+                        Class<?> ft = f.getType();
+                        if (ft.isPrimitive() || ft.isArray()) continue;
+                        String fn = ft.getName();
+                        if (!fn.startsWith("androidx.") && !fn.startsWith("com.apple.")) continue;
+                        try {
+                            f.setAccessible(true);
+                            Object v = f.get(o);
+                            if (v != null && !seen.containsKey(v)) { seen.put(v, v); next.add(v); }
+                        } catch (Throwable ignore) {}
+                    }
+                }
+            }
+            AmLog.i(TAG, "fm scan depth=" + depth + " saw " + visited);
+            layer = next;
+        }
+        return null;
+    }
+
+    /** 还有一条完全确定的路：decor 里的 FragmentContainerView 类名没被混淆，
+     *  它持有子 Fragment，而任意 Fragment 都能问出 FragmentManager。
+     *  方法名可能被抹，所以按「0 参 + 返回类型是 Fragment 子类」找。 */
+    private static Object fmFromDecorViews(Activity a) {
+        try {
+            View dec = a.getWindow().getDecorView();
+            java.util.ArrayList<View> q = new java.util.ArrayList<View>();
+            q.add(dec);
+            int guard = 0;
+            while (!q.isEmpty() && guard++ < 6000) {
+                View v = q.remove(0);
+                String cn = v.getClass().getName();
+                if (cn.endsWith("FragmentContainerView")) {
+                    Object f = fragOfContainer(v);
+                    if (f != null) {
+                        Object fm = fmFromAccessor(f);
+                        if (fm != null) {
+                            AmLog.i(TAG, "fm via container " + cn + " frag="
+                                    + f.getClass().getName());
+                            return fm;
+                        }
+                    }
+                }
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+                }
+            }
+            AmLog.i(TAG, "fm via container: none (scanned " + guard + " views)");
+        } catch (Throwable t) {
+            AmLog.i(TAG, "fmFromDecorViews failed " + t);
+        }
+        return null;
+    }
+
+    private static Object fragOfContainer(View v) {
+        for (Method m : allMethods(v.getClass())) {
+            if (m.getParameterTypes().length != 0) continue;
+            Class<?> r = m.getReturnType();
+            if (sFragBaseCls == null || r.isPrimitive() || !sFragBaseCls.isAssignableFrom(r)) continue;
+            try {
+                m.setAccessible(true);
+                Object f = m.invoke(v);
+                if (f != null) return f;
+            } catch (Throwable ignore) {}
+        }
         return null;
     }
 
     private static java.util.List<?> findFragmentList(Object fm) {
         if (fm == null) return null;
+        // 7.1.0 的 getFragments 名字也被抹了：找 0 参、返回 List/ArrayList 的方法。
+        for (Method m : fm.getClass().getMethods()) {
+            if (m.getParameterTypes().length != 0) continue;
+            Class<?> r = m.getReturnType();
+            if (!java.util.List.class.isAssignableFrom(r)
+                    && !java.util.ArrayList.class.isAssignableFrom(r)) continue;
+            try {
+                Object v = m.invoke(fm);
+                if (v instanceof java.util.List) {
+                    java.util.List<?> l = (java.util.List<?>) v;
+                    for (Object f : l) {
+                        if (f != null && f.getClass().getName().contains("PlayerMainFragment")) return l;
+                    }
+                    if (!l.isEmpty()) return l;
+                }
+            } catch (Throwable ignore) {}
+        }
         java.util.List<?> fallback = null;
         String[] names = new String[]{"getFragments", "a", "d", "e"};
         for (String name : names) {
@@ -2800,24 +4001,156 @@ public class LandscapeCore {
         return sb.length() == 0 ? "empty" : sb.toString();
     }
 
+    /** 原生队列页是 NavController 带参数建的：onCreateView 里会把 arguments 中
+     *  G0 这个 key 的 Parcelable 取出来塞进静态字段 H0（并把 h0 置 true）。
+     *  我们手动 newInstance 时传的是空 Bundle，H0 永远是 null，队列页拿不到这次
+     *  会话的播放状态——表现出来就是列表里没有「历史记录」那一段，吸顶条也只写
+     *  「队列」（因为最顶上的段确实只剩队列了）。
+     *  这里把 AM 自己缓存的 H0 按它自己的 key 塞回 arguments，走回原生初始化路径。 */
+    private static android.os.Bundle queueArgsBundle(Class<?> fragCls) {
+        android.os.Bundle b = new android.os.Bundle();
+        try {
+            String key = null;
+            try {
+                java.lang.reflect.Field kf = fragCls.getDeclaredField("G0");
+                kf.setAccessible(true);
+                Object kv = kf.get(null);
+                if (kv instanceof String) key = (String) kv;
+            } catch (Throwable ignore) {}
+            Object state = null;
+            try {
+                java.lang.reflect.Field sf = fragCls.getDeclaredField("H0");
+                sf.setAccessible(true);
+                state = sf.get(null);
+            } catch (Throwable ignore) {}
+            if (key != null && state instanceof android.os.Parcelable) {
+                b.putParcelable(key, (android.os.Parcelable) state);
+                AmLog.i(TAG, "prewarm: args restored key=" + key + " state="
+                        + state.getClass().getSimpleName());
+            } else {
+                AmLog.i(TAG, "prewarm: args empty key=" + key + " state=" + state);
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "prewarm: args probe failed " + t);
+        }
+        return b;
+    }
+
+    /** 找 FM 树里已经存在的原生队列页实例（不是我们自己 new 的那一个）。
+     *  原生实例是 NavController 带着队列状态参数建出来的，列表里三段齐全
+     *  （历史记录 / 队列 / 继续播放），直接借它的 RecyclerView 比自己造一个靠谱。 */
+    private static Object findExistingQueueFragment(Object fm, int depth) {
+        if (fm == null || depth > 3) return null;
+        java.util.List<?> list = findFragmentList(fm);
+        if (list == null) return null;
+        Object mine = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+        for (Object f : list) {
+            if (f == null || f == mine) continue;
+            String cn = f.getClass().getName();
+            if (cn.endsWith("NewPlayerQueueViewFragment") && fragViewOf(f) != null) {
+                // 1.6.31：跳过我们自己造的实例（含上一轮没被清干净的）。
+                // 它们的数据只有历史记录那一段，复用它们就是「退化」本身。
+                if (isSyntheticFragment(f)) {
+                    AmLog.i(TAG, "prewarm: skip synthetic queue frag "
+                            + Integer.toHexString(System.identityHashCode(f)));
+                    continue;
+                }
+                return f;
+            }
+            Object childFm = null;
+            for (Method m : allMethods(f.getClass())) {
+                if (m.getParameterTypes().length != 0) continue;
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                if (!m.getReturnType().getName().startsWith("androidx.fragment.")) continue;
+                try { m.setAccessible(true); childFm = m.invoke(f); } catch (Throwable ignore) {}
+                if (childFm != null) break;
+            }
+            if (childFm != null) {
+                Object r = findExistingQueueFragment(childFm, depth + 1);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    /** 1.6.31：这个 fragment 是不是我们自己 new 出来的预热实例。 */
+    private static boolean isSyntheticFragment(Object f) {
+        if (f == null) return false;
+        for (int i = sSyntheticFrags.size() - 1; i >= 0; i--) {
+            Object o = sSyntheticFrags.get(i).get();
+            if (o == null) {
+                sSyntheticFrags.remove(i);
+                continue;
+            }
+            if (o == f) return true;
+        }
+        return false;
+    }
+
+    /** 1.6.55：登记表里还活着的实例数。known 会把「已经回收的弱引用」也算进去，
+     *  光看 known 刷到 7 会误判成泄漏，得看 alive。 */
+    private static int aliveSynthetic() {
+        int n = 0;
+        for (int i = sSyntheticFrags.size() - 1; i >= 0; i--) {
+            if (sSyntheticFrags.get(i).get() == null) sSyntheticFrags.remove(i);
+            else n++;
+        }
+        return n;
+    }
+
     private static void prewarmQueue(Activity a) {
+        sPrewarmBuiltAt = SystemClock.uptimeMillis();
         try {
             View dec = a.getWindow().getDecorView();
             if (!(dec instanceof ViewGroup)) return;
             Object fm = findActivityFragmentManager(a);
+            Class<?> fragBase = fragBaseClass(a);
+            if (fm == null || fragBase == null) {
+                AmLog.i(TAG, "prewarm: no FragmentManager fm=" + fm + " fragBase=" + fragBase);
+                sPrewarmFailed = true;
+                return;
+            }
+            // 先看有没有已经存在的原生队列实例：它带着原生参数建的，三段齐全。
+            try {
+                Object nativeQ = findExistingQueueFragment(fm, 0);
+                if (nativeQ != null) {
+                    View nv = fragViewOf(nativeQ);
+                    View nrv = nv == null ? null : findRaw(nv, "queue_main_content");
+                    if (nrv == null && nv != null) nrv = findRecycler(nv);
+                    if (nrv != null) {
+                        if (nv != null && nv.getVisibility() != View.VISIBLE) {
+                            nv.setVisibility(View.VISIBLE);
+                            AmLog.i(TAG, "prewarm: reuse - native view was hidden, show it");
+                        }
+                        AmLog.i(TAG, "prewarm: reuse native queue instance rv="
+                                + nrv.getWidth() + "x" + nrv.getHeight()
+                                + " items=" + adapterItemCount(nrv));
+                        sPrewarmFragRef = new java.lang.ref.WeakReference<Object>(nativeQ);
+                        sPrewarmRvRef = new java.lang.ref.WeakReference<View>(nrv);
+                        sPrewarmReady = true;
+                        sPrewarmFailed = false;
+                        return;
+                    }
+                }
+            } catch (Throwable t) {
+                AmLog.i(TAG, "prewarm: reuse probe failed " + t);
+            }
             Object parent = findPlayerMainFragment(fm, 0);
             View parentView = null;
             if (parent != null) {
                 try {
-                    Object v = parent.getClass().getMethod("getView").invoke(parent);
-                    if (v instanceof View && ((View) v).getWidth() > 0) parentView = (View) v;
+                    // getView 的名字也被抹了：找 0 参、返回 View 的方法。
+                    for (Method m : parent.getClass().getMethods()) {
+                        if (m.getParameterTypes().length != 0) continue;
+                        if (!View.class.isAssignableFrom(m.getReturnType())) continue;
+                        Object v = m.invoke(parent);
+                        if (v instanceof View && ((View) v).getWidth() > 0) { parentView = (View) v; break; }
+                    }
                 } catch (Throwable ignore) {}
             }
             if (parent == null) {
-                AmLog.i(TAG, "prewarm: parent not found fm=" + fm + " list="
+                AmLog.i(TAG, "prewarm: no PlayerMainFragment, mount on decor list="
                         + fragNames(findFragmentList(fm)));
-                sPrewarmFailed = true;
-                return;
             }
             // 优先挂播放页父容器；它量不出来时退回 DecorView，避免整条预热因为
             // 父 view 还没测量就直接失败。
@@ -2842,88 +4175,87 @@ public class LandscapeCore {
 
             android.widget.FrameLayout root = new android.widget.FrameLayout(a);
             root.setTag("amland_prewarm");
-            root.setAlpha(0.01f);
-            root.setTranslationX(w);
+            // 以前靠 alpha 0.01 让容器“看不见但要排版”。AM++ 的液态玻璃会遍历层级、
+            // 按 alpha 判断要不要叠一层玻璃，这个半透明容器就会被当成图层处理。
+            // 改成不透明但整块推到屏幕外：一样能排版、同样看不见，也不会被当成玻璃目标。
+            root.setAlpha(1f);
+            root.setTranslationX(w + 8);
             root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             root.setId(View.generateViewId());
             pv.addView(root, new android.widget.FrameLayout.LayoutParams(w, h));
             sPrewarmRootRef = new java.lang.ref.WeakReference<android.widget.FrameLayout>(root);
             sPrewarmParentRef = new java.lang.ref.WeakReference<Object>(parent);
+            sPrewarmDropIssued = false;   // 1.6.55：新实例，拆标记归零
 
             Class<?> fragCls = Class.forName(
                     "com.apple.android.music.player.fragment.NewPlayerQueueViewFragment",
                     false, a.getClassLoader());
-            Object frag = fragCls.getDeclaredConstructor().newInstance();
-            // 队列 fragment 的基类 m 里 a/b/c 是 PlayerMainFragment 传进来的播放控制器；
-            // 预热 fragment 是手动挂成子 fragment，必须自己补齐，否则 onCreateView 拿到空控制器。
-            Class<?> baseM = Class.forName(
-                    "com.apple.android.music.player.fragment.m", false, a.getClassLoader());
-            for (String fn : new String[]{"a", "b", "c"}) {
-                try {
-                    Field f = baseM.getField(fn);
-                    f.set(frag, f.get(parent));
-                } catch (Throwable ignore) {}
-            }
+            // 7.1.0 的队列 fragment 有自己的 newInstance(Bundle)，优先用它（内部只做 setArguments）。
+            Object frag = null;
             try {
-                Class<?> baseE = Class.forName(
-                        "com.apple.android.music.player.fragment.e", false, a.getClassLoader());
-                Field z = baseE.getField("Z");
-                z.set(frag, z.get(parent));
+                Method ni = fragCls.getMethod("newInstance", android.os.Bundle.class);
+                frag = ni.invoke(null, queueArgsBundle(fragCls));
             } catch (Throwable ignore) {}
+            if (frag == null) frag = fragCls.getDeclaredConstructor().newInstance();
+            // 1.6.31：登记成「自己造的」，后面复用探测一律跳过它。
+            sSyntheticFrags.add(new java.lang.ref.WeakReference<Object>(frag));
+            AmLog.i(TAG, "prewarm: synthetic frag " + Integer.toHexString(System.identityHashCode(frag))
+                    + " known=" + sSyntheticFrags.size()
+                    + " alive=" + aliveSynthetic());
+            // 队列 fragment 的基类链（…→ b → c）上挂着播放门面：c.a 是 Lqxf、c.b 是 Ldxf，
+            // 正常由 PlayerMainFragment 注入（它自己也持有同类型字段）。手动 new 的实例这些字段是 null，
+            // onCreate 里 `this.a.a0 = QUEUE` 会直接炸，视图也就永远出不来。按类型补上。
+            int copied = copyFacadeFields(parent, frag);
+            AmLog.i(TAG, "prewarm: facade fields copied=" + copied);
 
-            Object cfm = parent.getClass().getMethod("getChildFragmentManager").invoke(parent);
-            // R8 把 FragmentTransaction 的 beginTransaction/add/commit 名字全抹了。
-            // 直接 new 事务类，再按参数形态找 add/commit，不再依赖被混淆的方法名。
-            Class<?> txCls = null;
-            for (String cn : new String[]{"androidx.fragment.app.a",
-                    "androidx.fragment.app.C1522a",
-                    "androidx.fragment.app.FragmentTransaction"}) {
-                try { txCls = Class.forName(cn, false, a.getClassLoader()); break; }
-                catch (Throwable ignore) {}
+            // R8 把 beginTransaction 整个内联掉了，FM 上根本没有这个方法；
+            // 但 androidx.fragment.app.a 的构造器直接吃 FragmentManager，add 是 d(int, Fragment, String, int)。
+            // 关键：必须挂在 PlayerMainFragment 的子 FragmentManager 里。
+            // 挂在 Activity 的 FM 上，fragment.getParentFragment() 是 null，
+            // AM 那条「父播放页 → 队列页」的回调（J(PlayerMainFragment$n)）根本不会触发，
+            // 结果就是只有 qxf 门面推过来的历史记录，没有「继续播放」那一段。
+            Object childFm = childFmOf(parent);
+            Object txFm = childFm != null ? childFm : fm;
+            if (childFm != null) AmLog.i(TAG, "prewarm: use childFragmentManager of PlayerMainFragment");
+            ensureFmSaveFilter(txFm);
+            Object tx = newBackStackRecord(txFm, fragBase);
+            if (tx == null) {
+                AmLog.i(TAG, "prewarm: no transaction class for fm=" + fm.getClass().getName());
+                dropPrewarmFragment(); sPrewarmFailed = true; return;
             }
-            if (txCls == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
-            Object tx = null;
-            for (java.lang.reflect.Constructor<?> ctor : txCls.getDeclaredConstructors()) {
-                Class<?>[] ps = ctor.getParameterTypes();
-                if (ps.length == 1 && ps[0].isAssignableFrom(cfm.getClass())) {
-                    ctor.setAccessible(true);
-                    tx = ctor.newInstance(cfm);
-                    break;
-                }
+            Method add = txAddMethod(tx.getClass(), fragBase);
+            if (add == null) {
+                AmLog.i(TAG, "prewarm: add(int,Fragment,String) not found on " + tx.getClass().getName());
+                dropPrewarmFragment(); sPrewarmFailed = true; return;
             }
-            if (tx == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
-            Method add = null;
-            for (Method m : txCls.getMethods()) {
-                Class<?>[] ps = m.getParameterTypes();
-                if (ps.length == 4 && ps[0] == Integer.TYPE && ps[2] == String.class
-                        && ps[3] == Integer.TYPE && ps[1].isInstance(frag)) {
-                    add = m; break;
-                }
-            }
-            if (add == null) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
-            add.invoke(tx, root.getId(), frag, "amland_prewarm", 1);
-            boolean committed = false;
-            for (Method m : txCls.getMethods()) {
-                Class<?>[] ps = m.getParameterTypes();
-                if (ps.length == 1 && ps[0] == Boolean.TYPE) {
-                    m.invoke(tx, true);
-                    committed = true;
-                    break;
-                }
-            }
+            if (add.getParameterTypes().length == 3) add.invoke(tx, root.getId(), frag, "amland_prewarm");
+            // 四参形态是 doAddOp(containerId, fragment, tag, opcode)，opcode=1 才是 OP_ADD。
+            // 1.6.4~1.6.6 这里误传 0（OP_NULL），事务照建、视图永远不出来。
+            else add.invoke(tx, root.getId(), frag, "amland_prewarm", 1);
+            boolean committed = commitTx(tx);
             if (!committed) {
-                for (Method m : txCls.getMethods()) {
-                    if (m.getParameterTypes().length == 0 && m.getReturnType() == Void.TYPE) {
-                        m.invoke(tx);
-                        committed = true;
-                        break;
-                    }
-                }
+                AmLog.i(TAG, "prewarm: commit not found on " + tx.getClass().getName());
+                dropPrewarmFragment(); sPrewarmFailed = true; return;
             }
-            if (!committed) { dropPrewarmFragment(); sPrewarmFailed = true; return; }
             sPrewarmFragRef = new java.lang.ref.WeakReference<Object>(frag);
-            AmLog.i(TAG, "prewarm: fragment added parent=" + parent.getClass().getSimpleName()
-                    + " root=" + w + "x" + h);
+            final Object fragForLog = frag;
+            final Object fmForLog = fm;
+            final Object txForLog = tx;
+            root.postDelayed(new Runnable() {
+                public void run() {
+                    View pv2 = fragViewOf(fragForLog);
+                    AmLog.i(TAG, "prewarm post: view=" + (pv2 == null ? "null"
+                            : pv2.getClass().getSimpleName() + " " + pv2.getWidth()
+                            + "x" + pv2.getHeight() + " kids="
+                            + (pv2 instanceof ViewGroup ? ((ViewGroup) pv2).getChildCount() : -1))
+                            + " txOps=" + txOps(txForLog)
+                            + " fmList=" + fragNames(findFragmentList(fmForLog)));
+                    if (pv2 == null) commitTx(txForLog);
+                }
+            }, 600);
+            AmLog.i(TAG, "prewarm: fragment added parent="
+                    + (parent == null ? "activity" : parent.getClass().getSimpleName())
+                    + " tx=" + tx.getClass().getSimpleName() + " root=" + w + "x" + h);
             waitPrewarmReady(root, 0);
         } catch (Throwable t) {
             AmLog.e(TAG, "prewarm FAILED", t);
@@ -2932,23 +4264,361 @@ public class LandscapeCore {
         }
     }
 
+    /** 深度优先找第一个 RecyclerView。 */
+    /** 取 fragment 的 childFragmentManager（0 参、返回 androidx.fragment.* 的 FragmentManager）。 */
+    private static Object childFmOf(Object frag) {
+        if (frag == null) return null;
+        for (Method m : allMethods(frag.getClass())) {
+            if (m.getParameterTypes().length != 0) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (!m.getReturnType().getName().startsWith("androidx.fragment.")) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(frag);
+                if (v == null) continue;
+                // 必须是 FragmentManager（有 E(int)->Fragment 这类特征）
+                if (isFragmentManagerShape(v.getClass())) return v;
+            } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+
+    private static boolean isFragmentManagerShape(Class<?> c) {
+        for (Method m : allMethods(c)) {
+            Class<?>[] q = m.getParameterTypes();
+            if (q.length == 1 && q[0] == Integer.TYPE
+                    && m.getReturnType().getName().startsWith("androidx.fragment.")) return true;
+        }
+        return false;
+    }
+
+    private static View findRecycler(View root) {
+        java.util.ArrayList<View> q = new java.util.ArrayList<View>();
+        q.add(root);
+        int guard = 0;
+        while (!q.isEmpty() && guard++ < 4000) {
+            View v = q.remove(0);
+            if (v.getClass().getName().endsWith("RecyclerView")) return v;
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    /** RecyclerView 上 adapter 的 itemCount；没 adapter 返回 -1。 */
+    private static Object adapterOf(View rv) {
+        try {
+            for (Method m : allMethods(rv.getClass())) {
+                if (m.getParameterTypes().length != 0) continue;
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                String rn = m.getReturnType().getName();
+                if (!rn.endsWith("Adapter") && !rn.endsWith("$f")) continue;
+                m.setAccessible(true);
+                Object v = m.invoke(rv);
+                if (v != null) return v;
+            }
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    private static boolean hasAdapter(View rv) {
+        return adapterOf(rv) != null;
+    }
+
+    private static int adapterItemCount(View rv) {
+        try {
+            Object adapter = adapterOf(rv);
+            if (adapter == null) return -1;
+            for (Method m : allMethods(adapter.getClass())) {
+                if (m.getParameterTypes().length != 0) continue;
+                if (m.getReturnType() != Integer.TYPE) continue;
+                if (m.getDeclaringClass() == Object.class) continue;
+                if ("hashCode".equals(m.getName())) continue;
+                m.setAccessible(true);
+                Object n = m.invoke(adapter);
+                if (n instanceof Integer) return ((Integer) n).intValue();
+            }
+        } catch (Throwable ignore) {}
+        return -1;
+    }
+
+    private static String treeSummary(View root) {
+        StringBuilder sb = new StringBuilder();
+        java.util.ArrayList<View> q = new java.util.ArrayList<View>();
+        q.add(root);
+        int guard = 0;
+        while (!q.isEmpty() && guard++ < 60) {
+            View v = q.remove(0);
+            if (v != root) sb.append(v.getClass().getSimpleName()).append('[').append(idName(v)).append("] ");
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+            }
+        }
+        return sb.length() == 0 ? "empty" : sb.toString();
+    }
+
+    /** 安全地取 fragment 的 view：有些 0 参返回 View 的方法（requireView）会抛。 */
+    private static View fragViewOf(Object frag) {
+        if (frag == null) return null;
+        // 0 参返回 View 的方法有好几个（getView 被抹名了，但 fragment 里还有一堆子 view 的
+        // 字段 getter）。之前取第一个，抓到的是 155px 高的 controls 条，误判成「没视图」。
+        // 改成取面积最大的那个 —— 根视图一定是最大的。
+        View best = null;
+        long bestArea = -1;
+        for (Method m : allMethods(frag.getClass())) {
+            if (m.getParameterTypes().length != 0) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (!View.class.isAssignableFrom(m.getReturnType())) continue;
+            try {
+                m.setAccessible(true);
+                Object v = m.invoke(frag);
+                if (!(v instanceof View)) continue;
+                View vv = (View) v;
+                if (vv.getParent() == null) continue;
+                long area = (long) vv.getWidth() * vv.getHeight();
+                if (area > bestArea) { bestArea = area; best = vv; }
+            } catch (Throwable ignore) {}
+        }
+        return best;
+    }
+
+    /** 原生打开队列时默认把「继续播放」那一段顶到最上面。我们抢来的列表是滚到 0 的，
+     *  所以这里先在离屏状态下把列表逐行滚一遍，找到「继续播放」段头所在的位置，
+     *  记下来，等挂进面板后再按这个位置对齐。 */
+    private static int sQueueAnchor = -1;
+
+    private static int findSectionPos(View rv, String want) {
+        try {
+            Method lmGetter = null;
+            for (Method m : allMethods(rv.getClass())) {
+                if (m.getParameterTypes().length == 0
+                        && m.getReturnType().getName().endsWith("RecyclerView$LayoutManager")) { lmGetter = m; break; }
+                if (m.getParameterTypes().length == 0
+                        && m.getReturnType().getName().endsWith("LayoutManager")) { lmGetter = m; break; }
+            }
+            if (lmGetter == null) return -1;
+            Object lm = lmGetter.invoke(rv);
+            if (lm == null) return -1;
+            Method toPos = null;
+            for (Method m : allMethods(lm.getClass())) {
+                Class<?>[] q = m.getParameterTypes();
+                if (q.length == 2 && q[0] == Integer.TYPE && q[1] == Integer.TYPE) { toPos = m; break; }
+            }
+            if (toPos == null) return -1;
+            int w = rv.getWidth() > 0 ? rv.getWidth() : 1000;
+            int h = rv.getHeight() > 0 ? rv.getHeight() : 1000;
+            int count = adapterItemCount(rv);
+            if (count <= 0) count = 200;
+            for (int i = 0; i < count && i < 200; i++) {
+                toPos.invoke(lm, Integer.valueOf(i), Integer.valueOf(0));
+                rv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+                rv.layout(0, 0, w, h);
+                View first = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildAt(0) : null;
+                String t = textsOf(first, 6);
+                if (t != null && t.contains(want)) {
+                    AmLog.i(TAG, "ipq: anchor found at " + i + " " + t);
+                    return i;
+                }
+            }
+            AmLog.i(TAG, "ipq: anchor not found in " + count);
+        } catch (Throwable t) {
+            AmLog.i(TAG, "ipq: anchor probe failed " + t);
+        }
+        return -1;
+    }
+
+    /** 逐位置步进找「继续播放」段头。每步只做 scrollToPosition，交给 RecyclerView 自己排版，
+     *  不像之前那样在外部强 measure/layout（那会把列表搞成空白）。视图此时是 INVISIBLE，不会闪。 */
+    private static void scanAnchor(final View rv, final int i, final int count) {
+        if (!(rv instanceof ViewGroup)) return;
+        try {
+            if (i > count) {
+                rv.setVisibility(View.VISIBLE);
+                if (sQueueAnchor >= 0) scrollToPos(rv, sQueueAnchor);
+                else {
+                    try {
+                        rv.getClass().getMethod("scrollToPosition", Integer.TYPE)
+                                .invoke(rv, Integer.valueOf(0));
+                    } catch (Throwable ignore) {}
+                }
+                AmLog.i(TAG, "ipq: anchor scan done pos=" + sQueueAnchor);
+                return;
+            }
+            rv.getClass().getMethod("scrollToPosition", Integer.TYPE).invoke(rv, Integer.valueOf(i));
+        } catch (Throwable t) {
+            rv.setVisibility(View.VISIBLE);
+            AmLog.i(TAG, "ipq: anchor scan failed " + t);
+            return;
+        }
+        rv.postDelayed(new Runnable() {
+            public void run() {
+                View f0 = ((ViewGroup) rv).getChildAt(0);
+                String t = textsOf(f0, 4);
+                if (t != null && t.contains("继续播放")) {
+                    sQueueAnchor = i;
+                    scrollToPos(rv, i);
+                    rv.setVisibility(View.VISIBLE);
+                    AmLog.i(TAG, "ipq: anchor found " + i + " " + t);
+                    for (int k = 0; k < 2; k++) {
+                        rv.postDelayed(new Runnable() {
+                            public void run() {
+                                scrollToPos(rv, sQueueAnchor);
+                                View c0 = ((ViewGroup) rv).getChildAt(0);
+                                AmLog.i(TAG, "ipq: anchor reapply " + sQueueAnchor
+                                        + " first=" + textsOf(c0, 4));
+                            }
+                        }, 260L + k * 420L);
+                    }
+                    return;
+                }
+                scanAnchor(rv, i + 1, count);
+            }
+        }, 8L);
+    }
+
+    private static void scrollToPos(View rv, int pos) {
+        try {
+            for (Method m : allMethods(rv.getClass())) {
+                if (m.getParameterTypes().length == 0
+                        && m.getReturnType().getName().endsWith("LayoutManager")) {
+                    Object lm = m.invoke(rv);
+                    if (lm == null) continue;
+                    for (Method mm : allMethods(lm.getClass())) {
+                        Class<?>[] q = mm.getParameterTypes();
+                        if (q.length == 2 && q[0] == Integer.TYPE && q[1] == Integer.TYPE) {
+                            mm.invoke(lm, Integer.valueOf(pos), Integer.valueOf(0));
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    /** 把 1~2px 的细分隔线找出来隐藏掉（吸顶条搬进面板后，AM 的分割线会残留一条）。 */
+    private static int hideThinLines(ViewGroup g, float dp) {
+        int n = 0;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View c = g.getChildAt(i);
+            int hh = c.getHeight();
+            if (c instanceof android.widget.TextView) continue;
+            if (hh > 0 && hh <= Math.max(3f, dp * 2.5f) && c.getVisibility() == View.VISIBLE) {
+                c.setVisibility(View.INVISIBLE);
+                n++;
+            }
+            if (c instanceof ViewGroup) n += hideThinLines((ViewGroup) c, dp);
+        }
+        return n;
+    }
+
+    /** 打印一层子树（id/尺寸/位移），确认吸顶条内部结构。 */
+    private static String stickyTree(View v) {
+        if (v == null) return "null";
+        StringBuilder sb = new StringBuilder();
+        sb.append(v.getClass().getSimpleName()).append('(').append(idName(v)).append(' ')
+          .append(v.getWidth()).append('x').append(v.getHeight())
+          .append(" ty=").append(v.getTranslationY()).append(')');
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            sb.append('{');
+            for (int i = 0; i < g.getChildCount() && i < 8; i++) {
+                View c = g.getChildAt(i);
+                sb.append(c.getClass().getSimpleName()).append('(').append(idName(c)).append(' ')
+                  .append(c.getWidth()).append('x').append(c.getHeight())
+                  .append(" vis=").append(c.getVisibility()).append(") ");
+            }
+            sb.append('}');
+        }
+        return sb.toString();
+    }
+
+    /** 把一棵 view 树里的文本按顺序串起来，用来确认某个段头/吸顶条到底存在不存在。 */
+    private static String textsOf(View root, int max) {
+        if (root == null) return "null";
+        java.util.ArrayList<View> q = new java.util.ArrayList<View>();
+        StringBuilder sb = new StringBuilder();
+        q.add(root);
+        int guard = 0, n = 0;
+        while (!q.isEmpty() && guard++ < 6000 && n < max) {
+            View v = q.remove(0);
+            if (v instanceof android.widget.TextView) {
+                CharSequence cs = ((android.widget.TextView) v).getText();
+                String t = cs == null ? "" : cs.toString().trim();
+                if (t.length() > 0 && t.length() < 40) { sb.append('[').append(t).append(']'); n++; }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+            }
+        }
+        return sb.toString();
+    }
+
+    /** adapter 的 itemViewType 连续段：段头行和歌曲行的 type 不一样，能看出三段怎么排的。 */
+    private static String typeRuns(View rv) {
+        try {
+            Object ad = adapterOf(rv);
+            if (ad == null) return "noadapter";
+            Method cnt = null, typ = null;
+            for (Method m : allMethods(ad.getClass())) {
+                Class<?>[] q = m.getParameterTypes();
+                if (q.length == 0 && m.getReturnType() == Integer.TYPE
+                        && "getItemCount".equals(m.getName())) cnt = m;
+                if (q.length == 1 && q[0] == Integer.TYPE && m.getReturnType() == Integer.TYPE
+                        && "getItemViewType".equals(m.getName())) typ = m;
+            }
+            if (cnt == null || typ == null) return "noMethods cnt=" + (cnt != null) + " typ=" + (typ != null);
+            cnt.setAccessible(true);
+            typ.setAccessible(true);
+            int n = (Integer) cnt.invoke(ad);
+            StringBuilder sb = new StringBuilder("n=" + n + " ");
+            int prev = -99, run = 0;
+            for (int i = 0; i < n && i < 300; i++) {
+                int t = (Integer) typ.invoke(ad, i);
+                if (t == prev) { run++; continue; }
+                if (prev != -99) sb.append(prev).append('x').append(run).append(' ');
+                prev = t; run = 1;
+            }
+            if (prev != -99) sb.append(prev).append('x').append(run);
+            return sb.toString();
+        } catch (Throwable t) {
+            return "err " + t;
+        }
+    }
+
     private static void waitPrewarmReady(final View root, final int tries) {
         if (root == null) { sPrewarmFailed = true; return; }
         root.postDelayed(new Runnable() {
             public void run() {
                 if (sPrewarmRootRef == null || sPrewarmRootRef.get() != root) return;
+                // 7.1.0 的队列布局不保证还有 queue_main_content 这个 id（binding 里 RecyclerView
+                // 是 hke.Z），所以改成：容器里出现 RecyclerView 且它挂上了 adapter 就算就绪。
                 View rv = findRaw(root, "queue_main_content");
+                if (rv == null) rv = findRecycler(root);
                 if (rv != null) {
-                    sPrewarmRvRef = new java.lang.ref.WeakReference<View>(rv);
-                    View clear = findRaw(root, "clear_button");
-                    if (clear != null) sPrewarmClearRef = new java.lang.ref.WeakReference<View>(clear);
-                    sPrewarmReady = true;
-                    int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
-                    AmLog.i(TAG, "prewarm: ready rows=" + rows + " rv=" + rv.getWidth() + "x" + rv.getHeight());
-                    return;
+                    // adapter 可能还没挂上（AM 是在 onViewCreated 之后才 attach 数据），
+                    // 之前死等 items>=0 会一直超时，然后把已经建好的 fragment 直接丢掉。
+                    int items = adapterItemCount(rv);
+                    if (true) {
+                        sPrewarmRvRef = new java.lang.ref.WeakReference<View>(rv);
+                        View clear = findRaw(root, "clear_button");
+                        if (clear != null) sPrewarmClearRef = new java.lang.ref.WeakReference<View>(clear);
+                        sPrewarmReady = true;
+                        int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
+                        AmLog.i(TAG, "prewarm: ready items=" + items + " adapter=" + hasAdapter(rv) + " rows=" + rows
+                                + " rv=" + rv.getWidth() + "x" + rv.getHeight());
+                        AmLog.i(TAG, "prewarm: types " + typeRuns(rv));
+                        sQueueAnchor = findSectionPos(rv, "继续播放");
+                        AmLog.i(TAG, "prewarm: labels " + textsOf(root, 30));
+                        return;
+                    }
                 }
                 if (tries >= 35) {
-                    AmLog.i(TAG, "prewarm: timeout, no queue_main_content");
+                    AmLog.i(TAG, "prewarm: timeout, no queue list tree=" + treeSummary(root));
                     sPrewarmFailed = true;
                     dropPrewarmFragment();
                     return;
@@ -2960,28 +4630,160 @@ public class LandscapeCore {
 
     /** 销毁屏幕外的预热 fragment/容器。退出横屏时调用，避免下一次进入重复挂一份。 */
     private static void dropPrewarmFragment() {
+        dropPrewarmFragment(2);
+    }
+
+    /**
+     * 1.6.37：拆预热容器之前必须确认 fragment 真的从 FragmentManager 里删掉了。
+     * 否则 FM 销毁时按容器 id 找视图 → No view found for id 0x3e → 直接崩。
+     * 删不掉时宁可留着那个屏外容器，也不能让容器先没。
+     */
+    private static void dropPrewarmFragment(final int retry) {
+        if (sPrewarmDropping) return;
+        sPrewarmDropping = true;
+        try {
+            dropPrewarmFragment0(retry);
+        } finally {
+            sPrewarmDropping = false;
+        }
+    }
+
+    /**
+     * 1.6.55：拆除判据从「commit 的返回值」改成「FM 里还有没有这个 fragment」。
+     * 旧实现有两个假阴性：
+     *  1) commitTxNow 按名字找 commitNow，R8 改名后永远找不到 → 退回异步 commit；
+     *  2) 异步 commit 下一帧才执行，同一帧查「视图还挂着」必然为 true → 判失败 →
+     *     120ms 后重建事务，而这时 fragment 已经被删了，doAddOp(OP_REMOVE) 又抛异常 →
+     *     再判失败…… 一路 retry=2/1/0 走完，引用全留着，日志看起来像「删不掉」。
+     * 现在：事务只发一次（sPrewarmDropIssued），判成功只看 fragInList + 视图挂载。
+     */
+    private static void dropPrewarmFragment0(final int retry) {
         Object parent = sPrewarmParentRef == null ? null : sPrewarmParentRef.get();
         Object frag = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+        if (frag == null) {
+            clearPrewarmRefs();
+            return;
+        }
+        Object cfm = childFmOf(parent);
+        boolean inFm = fragInList(cfm == null ? null : findFragmentList(cfm), frag);
+        View fv = fragViewOf(frag);
+        boolean attachedView = fv != null && fv.getParent() != null;
+
+        if (!inFm && !attachedView) {
+            AmLog.i(TAG, "prewarm: dropped frag=" + Integer.toHexString(System.identityHashCode(frag))
+                    + " (fm=false view=false round=" + (2 - retry) + ")");
+            clearPrewarmRefs();
+            return;
+        }
+        if (!inFm) {
+            // 已经不在 FM 里，只是视图还挂在离屏容器上 —— 自己摘，不用再碰 FM。
+            try {
+                if (fv.getParent() instanceof ViewGroup) ((ViewGroup) fv.getParent()).removeView(fv);
+            } catch (Throwable ignore) {}
+            AmLog.i(TAG, "prewarm: dropped frag=" + Integer.toHexString(System.identityHashCode(frag))
+                    + " (fm=false view detached round=" + (2 - retry) + ")");
+            clearPrewarmRefs();
+            return;
+        }
+        if (retry > 0) {
+            if (!sPrewarmDropIssued) sPrewarmDropIssued = issueRemoveTx(parent, frag);
+            final android.os.Handler h = new android.os.Handler(Looper.getMainLooper());
+            h.postDelayed(new Runnable() {
+                public void run() { dropPrewarmFragment(retry - 1); }
+            }, 120L);
+            return;
+        }
+        // 兜底：轮到最后一轮它还在 FM 里。1.6.37 的教训是容器绝不能先拆（否则 AM 销毁时
+        // 按容器 id 找视图 → No view found），但也不能就这么把 106 行列表原样留着。
+        defusePrewarmFragment(frag, fv);
+        AmLog.i(TAG, "prewarm: defused (still in fm) frag="
+                + Integer.toHexString(System.identityHashCode(frag)) + " issued=" + sPrewarmDropIssued);
+        sPrewarmFragRef = null;
+        sPrewarmReady = false;
+        sPrewarmUsed = false;
+        sPrewarmDropIssued = false;
+        // parent / root 引用故意保留：fragment 还在 FM 里，容器拆了会崩。
+    }
+
+    private static boolean fragInList(java.util.List<?> list, Object frag) {
+        if (list == null || frag == null) return false;
+        for (int i = 0; i < list.size(); i++) if (list.get(i) == frag) return true;
+        return false;
+    }
+
+    /** 发一次 OP_REMOVE 事务。优先同步 commitNow（立刻生效），拿不到再异步 commit。 */
+    private static boolean issueRemoveTx(Object parent, Object frag) {
         try {
-            if (parent != null && frag != null) {
-                Object cfm = parent.getClass().getMethod("getChildFragmentManager").invoke(parent);
-                Object tx = cfm.getClass().getMethod("beginTransaction").invoke(cfm);
-                Method remove = null;
-                for (Method m : tx.getClass().getMethods()) {
-                    if (!"remove".equals(m.getName()) || m.getParameterTypes().length != 1) continue;
-                    remove = m;
-                    break;
-                }
-                if (remove != null) {
-                    remove.invoke(tx, frag);
-                    try {
-                        tx.getClass().getMethod("commitNowAllowingStateLoss").invoke(tx);
-                    } catch (Throwable ignore) {
-                        tx.getClass().getMethod("commitAllowingStateLoss").invoke(tx);
-                    }
-                }
+            Object cfm = childFmOf(parent);
+            if (cfm == null) {
+                AmLog.i(TAG, "prewarm: drop - no childFragmentManager");
+                return false;
             }
+            Object tx = newBackStackRecord(cfm, null);
+            if (tx == null) {
+                AmLog.i(TAG, "prewarm: drop - no transaction class");
+                return false;
+            }
+            Method op = null;
+            for (Method m : allMethods(tx.getClass())) {
+                Class<?>[] q = m.getParameterTypes();
+                if (q.length != 4 || q[0] != Integer.TYPE) continue;
+                if (!q[1].isAssignableFrom(frag.getClass())) continue;
+                if (q[2] != String.class || q[3] != Integer.TYPE) continue;
+                m.setAccessible(true);
+                op = m;
+                break;
+            }
+            if (op == null) {
+                AmLog.i(TAG, "prewarm: drop - doAddOp(4) not found");
+                return false;
+            }
+            op.invoke(tx, Integer.valueOf(0), frag, "amland_prewarm", Integer.valueOf(3)); // OP_REMOVE
+            if (commitTxNow(tx)) {
+                AmLog.i(TAG, "prewarm: remove tx committed now ops=" + txOps(tx));
+                return true;
+            }
+            boolean async = commitTx(tx);
+            AmLog.i(TAG, "prewarm: remove tx queued async=" + async + " ops=" + txOps(tx));
+            return async;
+        } catch (Throwable t) {
+            AmLog.i(TAG, "prewarm: drop failed " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 1.6.55：删不掉时的降级止血。重的东西全挂在 fragment.mView 那棵树下面
+     * （RecyclerView + 适配器 + 106 行 item 视图 + 封面 ImageView），
+     * 所以先把子视图清空、再把「值等于这棵根视图」的字段置 null，
+     * 这样 FM 里只剩一个空壳，等它随 Activity 一起回收。全程按字段值定位，不认被 R8 抹掉的名字。
+     */
+    private static void defusePrewarmFragment(Object frag, View fv) {
+        if (fv == null) return;
+        try {
+            if (fv instanceof ViewGroup) ((ViewGroup) fv).removeAllViews();
         } catch (Throwable ignore) {}
+        int nulled = 0;
+        for (Class<?> k = frag.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+            for (java.lang.reflect.Field f : k.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!View.class.isAssignableFrom(f.getType())) continue;
+                try {
+                    f.setAccessible(true);
+                    if (f.get(frag) == fv) {
+                        f.set(frag, null);
+                        nulled++;
+                    }
+                } catch (Throwable ignore) {}
+            }
+        }
+        try {
+            if (fv.getParent() instanceof ViewGroup) ((ViewGroup) fv.getParent()).removeView(fv);
+        } catch (Throwable ignore) {}
+        AmLog.i(TAG, "prewarm: defuse cleared kids + nulled fields=" + nulled);
+    }
+
+    private static void clearPrewarmRefs() {
         try {
             android.widget.FrameLayout root = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
             if (root != null && root.getParent() instanceof ViewGroup) {
@@ -2995,6 +4797,7 @@ public class LandscapeCore {
         sPrewarmParentRef = null;
         sPrewarmReady = false;
         sPrewarmUsed = false;
+        sPrewarmDropIssued = false;
     }
 
     /** 预热根只在“屏幕外、alpha 0.01”时应该存在；队列关闭/挂载完成后必须 INVISIBLE，
@@ -4615,6 +6418,12 @@ public class LandscapeCore {
     private static int sIpqTries;
     /** 1.2.16：预热失败不退回原生 QUEUE，而是在当前面板里重建预热，最多再试两次。 */
     private static int sIpqPrewarmRetries;
+    /** 搬进面板的那条原生吸顶条，关面板时要按原位还回去；
+     *  不还的话第二次打开时 AM 的队列视图里已经没有它了，会退化成一堆没段头的列表。 */
+    private static java.lang.ref.WeakReference<View> sIpqStickyRef;
+    private static java.lang.ref.WeakReference<ViewGroup> sIpqStickyParent;
+    private static int sIpqStickyIdx = -1;
+    private static android.view.ViewGroup.LayoutParams sIpqStickyLp;
     private static java.lang.ref.WeakReference<ViewGroup> sIpqRvParent;
     private static android.view.ViewGroup.LayoutParams sIpqRvLp;
     private static int sIpqRvIdx = -1;
@@ -4850,11 +6659,154 @@ public class LandscapeCore {
         AmLog.i(TAG, "ipq: fast panel attached, AM pane untouched");
     }
 
+    /** 1.6.53：取一个 View 所属的 Activity（ContextWrapper 逐层剥）。 */
+    private static Activity activityOf(View v) {
+        try {
+            android.content.Context c = v == null ? null : v.getContext();
+            int guard = 0;
+            while (c instanceof android.content.ContextWrapper && guard++ < 8) {
+                if (c instanceof Activity) return (Activity) c;
+                c = ((android.content.ContextWrapper) c).getBaseContext();
+            }
+            return c instanceof Activity ? (Activity) c : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 1.6.53：预热实例不属于当前 Activity（转屏后旧 Activity 已 destroy）时，
+     *  把它 addView 进新窗口会在子 View 的 onViewAttachedToWindow 里用已销毁的
+     *  Activity 起 Glide 加载 —— "You cannot start a load for a destroyed activity"，
+     *  直接 FATAL。这是 100% 复现的那条闪退。 */
+    private static boolean prewarmDeadFor(View rv, Activity a) {
+        if (rv == null) return false;
+        Activity host = activityOf(rv);
+        if (host == null) return false;
+        if (host == a) {
+            try {
+                return host.isDestroyed() || host.isFinishing();
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        try {
+            return host.isDestroyed() || host.isFinishing() || host != a;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static void purgeDeadPrewarm(String why) {
+        AmLog.i(TAG, "prewarm: purge dead instance (" + why + ")");
+        sPrewarmRvRef = null;
+        sPrewarmRootRef = null;
+        sPrewarmReady = false;
+        sPrewarmFailed = false;
+        sPrewarmBuiltAt = 0L;
+        sIpqPrewarmUsed = false;
+        if (sPrewarmFragRef != null) sPrewarmFragRef.clear();
+    }
+
+    /** 1.6.54：我们造的预热 fragment 绝不能进 FragmentManager 的保存态。
+     *  否则转屏后新 Activity 恢复它时找不到容器视图，直接
+     *  "No view found for id 0x… for fragment NewPlayerQueueViewFragment… tag=amland_prewarm" 崩掉。
+     *  做法：在 saveAllState 形态的方法返回后，把它从 Parcelable 的列表里剔出去。 */
+    private static boolean summaryHasPrewarmTag(Object o) {
+        Class<?> c = o.getClass();
+        int depth = 0;
+        while (c != null && c != Object.class && depth++ < 8) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (f.getType() != String.class) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(o);
+                    if (v instanceof String && ((String) v).startsWith("amland_prewarm")) return true;
+                } catch (Throwable ignore) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private static int stripPrewarmFromState(Object state, int depth) {
+        if (state == null || depth > 4) return 0;
+        int removed = 0;
+        Class<?> c = state.getClass();
+        int guard = 0;
+        while (c != null && c != Object.class && guard++ < 8) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!java.util.List.class.isAssignableFrom(f.getType())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(state);
+                    if (!(v instanceof java.util.List)) continue;
+                    java.util.List<?> list = (java.util.List<?>) v;
+                    java.util.Iterator<?> it = list.iterator();
+                    while (it.hasNext()) {
+                        Object e = it.next();
+                        if (e == null) continue;
+                        if (summaryHasPrewarmTag(e)) {
+                            it.remove();
+                            removed++;
+                        } else {
+                            removed += stripPrewarmFromState(e, depth + 1);
+                        }
+                    }
+                } catch (Throwable ignore) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return removed;
+    }
+
+    private static boolean sFmSaveFilterOn = false;
+
+    private static void ensureFmSaveFilter(Object fm) {
+        if (sFmSaveFilterOn || fm == null) return;
+        sFmSaveFilterOn = true;
+        int n = 0;
+        try {
+            for (final Method m : allMethods(fm.getClass())) {
+                if (m.getParameterTypes().length != 0) continue;
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                if (!android.os.Parcelable.class.isAssignableFrom(m.getReturnType())) continue;
+                try {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            try {
+                                int k = stripPrewarmFromState(p.getResult(), 0);
+                                if (k > 0) {
+                                    AmLog.i(TAG, "fm save: dropped prewarm fragments n=" + k
+                                            + " via " + m.getName());
+                                }
+                            } catch (Throwable ignore) {
+                            }
+                        }
+                    });
+                    n++;
+                } catch (Throwable ignore) {
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        AmLog.i(TAG, "fm save filter installed hooks=" + n + " fm=" + fm.getClass().getName());
+    }
+
     /** 预热列表还没出来：面板已经开着，AM 左栏保持活着，轮询到列表再挂。 */
     private static void ipqAwaitPrewarm(final Activity a, final int token,
                                         final View dec, final int tries) {
         if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
         View rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+        if (prewarmDeadFor(rv, a)) {
+            purgeDeadPrewarm("await");
+            dec.post(new Runnable() {
+                public void run() { prewarmQueue(a); }
+            });
+            rv = null;
+        }
         if (sPrewarmReady && rv != null) {
             sIpqPrewarmUsed = true;
             sIpqPrewarmWait = false;
@@ -4901,6 +6853,10 @@ public class LandscapeCore {
     private static int sIpqSongTries;
     private static java.lang.ref.WeakReference<View> sIpqQRootRef;
     private static int sIpqQRootVis = -1;
+    /** 被我们 GONE 掉的原生队列 fragment view 及其原可见性；
+     *  不恢复的话，下一次“规规矩矩”再打开时借到的是一个 GONE 的视图。 */
+    private static java.lang.ref.WeakReference<View> sIpqFragViewRef;
+    private static int sIpqFragViewVis = -1;
 
     private static boolean ipqIsAncestor(View maybeAnc, View v) {
         View p = v;
@@ -5440,16 +7396,20 @@ public class LandscapeCore {
     private static void ipqHideQueueFragment(Activity a) {
         if (a == null) return;
         try {
-            Object fm = a.getClass().getMethod("getSupportFragmentManager").invoke(a);
-            Object listObj = fm.getClass().getMethod("getFragments").invoke(fm);
-            if (!(listObj instanceof java.util.List)) return;
-            for (Object f : (java.util.List<?>) listObj) {
+            Object fm = findActivityFragmentManager(a);
+            java.util.List<?> list = findFragmentList(fm);
+            if (list == null) return;
+            for (Object f : list) {
                 if (f == null) continue;
                 if (!f.getClass().getName().contains("NewPlayerQueueViewFragment")) continue;
                 Object v = f.getClass().getMethod("getView").invoke(f);
                 if (v instanceof View && ((View) v).getVisibility() != View.GONE) {
+                    if (sIpqFragViewRef == null || sIpqFragViewRef.get() != v) {
+                        sIpqFragViewRef = new java.lang.ref.WeakReference<View>((View) v);
+                        sIpqFragViewVis = ((View) v).getVisibility();
+                    }
                     ((View) v).setVisibility(View.GONE);
-                    AmLog.i(TAG, "ipq: queue fragment view -> GONE");
+                    AmLog.i(TAG, "ipq: queue fragment view -> GONE (was " + sIpqFragViewVis + ")");
                 }
             }
         } catch (Throwable t) {
@@ -5533,6 +7493,7 @@ public class LandscapeCore {
         }
         sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null && sPrewarmRvRef.get() != null
                 && preRootAlive;
+        sIpqRepairs = 0;
         sIpqPrewarmWait = false;
         if (!sIpqPrewarmUsed) {
             // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
@@ -5592,6 +7553,83 @@ public class LandscapeCore {
     private static boolean sIpqPrewarmRestored;
 
     /** 占位字要等列表真的长出第一行再撤，否则会先露出一块空黑，过一秒才"啪"地填满。 */
+    /** 原生那条「队列 / 清除」是 AM 自己的分段标题，必须保留。
+     *  但它原来是在 2772 宽的父容器里量的，搬到右栏后宽度没重算，「清除」会被右边缘裁掉一半。
+     *  这里只做宽度的重新贴合，不动文案、不动可见性。 */
+    /** 1.6.45：清掉通栏细线。只认 android.view.View 本体 + 高度<=5dp + 有背景，
+     *  子类（ProgressBar 等）和其它控件一律不碰。返回隐藏了几个。 */
+    private static int hideHairlines(View root, String why) {
+        int n = 0;
+        if (root == null) return 0;
+        java.util.ArrayDeque<View> q = new java.util.ArrayDeque<View>();
+        q.add(root);
+        int guard = 0;
+        while (!q.isEmpty() && guard++ < 4000) {
+            View v = q.poll();
+            if (v == null) continue;
+            try {
+                if (v.getClass() == View.class) {
+                    int h = v.getHeight();
+                    if (h <= 0 && v.getLayoutParams() != null) h = v.getLayoutParams().height;
+                    if (h > 0 && h <= Math.round(5f * v.getResources().getDisplayMetrics().density)
+                            && v.getBackground() != null) {
+                        if (v.getVisibility() != View.GONE) {
+                            v.setVisibility(View.GONE);
+                            n++;
+                            AmLog.i(TAG, "ipq: hairline gone why=" + why + " h=" + h
+                                    + " bg=" + v.getBackground().getClass().getSimpleName());
+                        }
+                        continue;
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+            }
+        }
+        return n;
+    }
+
+    private static void styleQueueSections(View rv) {
+        try {
+            View root = rv;
+            for (int i = 0; i < 6 && root.getParent() instanceof View; i++) {
+                root = (View) root.getParent();
+            }
+            View header = findByIdName(root, "sticky_header_container");
+            if (header == null) header = findByIdName(root, "sticky_header_clip_container");
+            if (header == null) {
+                AmLog.i(TAG, "ipq: sticky header not found");
+                return;
+            }
+            int before = header.getWidth();
+            for (int i = 0; i < 3; i++) {
+                ViewGroup.LayoutParams lp = header.getLayoutParams();
+                if (lp == null) break;
+                if (lp.width != android.view.ViewGroup.LayoutParams.MATCH_PARENT) {
+                    lp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+                    header.setLayoutParams(lp);
+                }
+                header.requestLayout();
+                header = header.getParent() instanceof View ? (View) header.getParent() : header;
+                if (header == rv) break;
+            }
+            rv.requestLayout();
+            // 1.6.45：吸顶条被我们拉成整列宽之后，它下面那条 1~2dp 的分隔线也从"局部短横"
+            // 变成一条横跨整个右栏的通栏线，很刺眼。这里只清掉这种真正的细线：
+            // 必须是 android.view.View 本体（不含子类）、高度 <= 5dp、带背景，避免误伤进度条之类。
+            int killed = hideHairlines(header, "sticky") + hideHairlines(rv, "list");
+            AmLog.i(TAG, "ipq: hairlines hidden n=" + killed);
+            AmLog.i(TAG, "ipq: sticky header widen " + before + " -> "
+                    + (findByIdName(root, "sticky_header_container") == null ? "?"
+                       : String.valueOf(findByIdName(root, "sticky_header_container").getWidth())));
+        } catch (Throwable t) {
+            AmLog.i(TAG, "ipq: styleQueueSections failed " + t);
+        }
+    }
+
     private static void ipqRemovePlaceholderWhenReady(final android.widget.LinearLayout col,
                                                       final View rv, final View dec) {
         if (col == null) return;
@@ -5711,6 +7749,41 @@ public class LandscapeCore {
         }
     }
 
+    /** 1.6.40：面板内容退化时，把当前预热实例整个换掉再挂一次。 */
+    private static void ipqRebuildQueue(final Activity act, final View dec) {
+        if (act == null || dec == null) return;
+        final int token = sIpqOpenToken;
+        try {
+            View old = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+            if (old != null && old.getParent() instanceof ViewGroup) {
+                ((ViewGroup) old.getParent()).removeView(old);
+            }
+            View sh = sIpqStickyRef == null ? null : sIpqStickyRef.get();
+            if (sh != null && sh.getParent() instanceof ViewGroup) {
+                ((ViewGroup) sh.getParent()).removeView(sh);
+            }
+            sIpqStickyRef = null;
+            dropPrewarmFragment();
+            sPrewarmFailed = false;
+            sIpqPrewarmUsed = false;
+            sIpqTries = 0;
+            prewarmQueue(act);
+            AmLog.i(TAG, "rebuild: prewarm restarted");
+            dec.postDelayed(new Runnable() {
+                public void run() {
+                    if (token != sIpqOpenToken || !sIpqOn) return;
+                    sIpqPrewarmUsed = sPrewarmReady && sPrewarmRvRef != null
+                            && sPrewarmRvRef.get() != null;
+                    AmLog.i(TAG, "rebuild: re-attach used=" + sIpqPrewarmUsed
+                            + " ready=" + sPrewarmReady);
+                    ipqAttach(act, token);
+                }
+            }, 500L);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "rebuild FAILED", t);
+        }
+    }
+
     private static void ipqAttach(final Activity a, final int token) {
         if (token != sIpqOpenToken || !sIpqOn) return;
         final Activity act = a == null ? sActivity : a;
@@ -5736,6 +7809,21 @@ public class LandscapeCore {
                 dec.postDelayed(new Runnable() {
                     public void run() { ipqAttach(act, token); }
                 }, 100L);
+            } else {
+                ipqShowQueueError("队列加载失败，请关闭面板后重试");
+            }
+            return;
+        }
+        if (prewarmDeadFor(rv, act)) {
+            // 走到这里就说明预热的列表是旧 Activity 的：绝不能 addView 进新窗口。
+            purgeDeadPrewarm("attach");
+            AmLog.i(TAG, "ipq: refuse attaching dead prewarm");
+            if (sIpqTries++ < 40) {
+                final Activity fa = act;
+                final int ft = token;
+                dec.postDelayed(new Runnable() {
+                    public void run() { ipqAttach(fa, ft); }
+                }, 200L);
             } else {
                 ipqShowQueueError("队列加载失败，请关闭面板后重试");
             }
@@ -5784,7 +7872,12 @@ public class LandscapeCore {
                     sIpqRvParent = new java.lang.ref.WeakReference<ViewGroup>(op);
                     sIpqRvIdx = op.indexOfChild(rv);
                     sIpqRvLp = rv.getLayoutParams();
-                    op.removeView(rv);
+                    sIpqMovingRv = true;
+                    try {
+                        op.removeView(rv);
+                    } finally {
+                        sIpqMovingRv = false;
+                    }
                 } else if (cur != null) {
                     // 非 ViewGroup 的 parent 拿不下来，继续 addView 会抛
                     // “child already has a parent”，然后留下永久载入中。
@@ -5796,7 +7889,98 @@ public class LandscapeCore {
                 rv.setBackgroundColor(0x00000000);
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                // 「历史记录 / 清除」这条是吸顶条，在 RecyclerView 外面（fragment 根视图的
+                // sticky_header_container 里），只搬列表就会把它丢掉。一起搬到列表上面。
+                try {
+                    Object qf = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+                    View fv = qf == null ? null : fragViewOf(qf);
+                    View sh = fv == null ? null : findRaw(fv, "sticky_header_container");
+                    if (sh == null && fv != null) sh = findRaw(fv, "sticky_header_clip_container");
+                    View prevSh = sIpqStickyRef == null ? null : sIpqStickyRef.get();
+                    if (sh != null && sh == prevSh && sh.getParent() == col) {
+                        AmLog.i(TAG, "ipq: sticky already in panel");
+                        sh = null;
+                    }
+                    if (sh != null && sh != rv && sh.getParent() instanceof ViewGroup) {
+                        ViewGroup sp0 = (ViewGroup) sh.getParent();
+                        sIpqStickyParent = new java.lang.ref.WeakReference<ViewGroup>(sp0);
+                        sIpqStickyIdx = sp0.indexOfChild(sh);
+                        sIpqStickyLp = sh.getLayoutParams();
+                        sIpqStickyRef = new java.lang.ref.WeakReference<View>(sh);
+                        sp0.removeView(sh);
+                        android.widget.LinearLayout.LayoutParams hlp =
+                                new android.widget.LinearLayout.LayoutParams(
+                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+                        // col 的第 0 个孩子是面板自己的标题条（播放队列 / 清除 / ×），
+                        // 吸顶条必须插在它下面，插到 0 就会把「历史记录」顶到「播放队列」上面。
+                        int hIdx = col.getChildCount() < 1 ? 0 : 1;
+                        col.addView(sh, hIdx, hlp);
+                        sh.setVisibility(View.VISIBLE);
+                        AmLog.i(TAG, "ipq: sticky header moved size=" + sh.getWidth() + "x" + sh.getHeight()
+                                + " labels=" + textsOf(sh, 8));
+                        // 这条吸顶条在原生页面里靠 translationY + 裁切做「顶上去/被挤走」的动画，
+                        // 搬到面板固定槽位后就会变成文字被切一半、还留一条分割线。
+                        // 这里把它钉死：位移恒 0、不裁切、隐藏内部细分隔线。
+                        final View shPin = sh;
+                        final float dpPin = sh.getResources().getDisplayMetrics().density;
+                        sh.post(new Runnable() {
+                            public void run() {
+                                try {
+                                    shPin.setTranslationY(0f);
+                                    if (shPin instanceof ViewGroup) {
+                                        ViewGroup sg = (ViewGroup) shPin;
+                                        sg.setClipChildren(false);
+                                        sg.setClipToPadding(false);
+                                        int hid = hideThinLines(sg, dpPin);
+                                        AmLog.i(TAG, "ipq: sticky pinned hid=" + hid + " "
+                                                + stickyTree(shPin));
+                                    }
+                                } catch (Throwable ignore) {}
+                            }
+                        });
+                    } else {
+                        AmLog.i(TAG, "ipq: sticky header missing sh=" + sh + " fv=" + fv);
+                    }
+                } catch (Throwable t) {
+                    AmLog.i(TAG, "ipq: sticky move failed " + t);
+                }
                 if (sIpqPrewarmUsed) setPrewarmVisible(false);
+                // 抢过来的 RecyclerView 还带着原来 2772x579 的测量尺寸，塞进 1469 宽的右栏后
+                // 宽度比栏还宽、高度只有半截，列表被裁掉一大块。这里按右栏尺寸强制重测一次。
+                final View rvFix = rv;
+                final android.widget.LinearLayout colFix = col;
+                col.post(new Runnable() {
+                    public void run() {
+                        try {
+                            int cw = colFix.getWidth();
+                            int ch = colFix.getHeight();
+                            if (cw <= 0 || ch <= 0) return;
+                            // 1.6.52：以前这里直接 layout(0, 0, cw, h)，等于把列表钉死在 col 顶部，
+                            // 面板标题「播放队列」和吸顶条「历史记录/清除」就被列表整个盖住了。
+                            // 现在按"列表上面那些兄弟的实际高度"算真实 top 再放。
+                            int top = 0;
+                            int idxRv = colFix.indexOfChild(rvFix);
+                            for (int i = 0; i < idxRv; i++) {
+                                View c = colFix.getChildAt(i);
+                                if (c != null && c.getVisibility() != View.GONE) {
+                                    int hh = c.getMeasuredHeight() > 0 ? c.getMeasuredHeight() : c.getHeight();
+                                    top += hh;
+                                }
+                            }
+                            int avail = ch - top;
+                            if (avail <= 0) avail = ch;
+                            rvFix.measure(View.MeasureSpec.makeMeasureSpec(cw, View.MeasureSpec.EXACTLY),
+                                    View.MeasureSpec.makeMeasureSpec(avail, View.MeasureSpec.AT_MOST));
+                            rvFix.layout(0, top, cw, top + rvFix.getMeasuredHeight());
+                            AmLog.i(TAG, "ipq: rv remeasured " + rvFix.getWidth() + "x" + rvFix.getHeight()
+                                    + " top=" + top + " col=" + cw + "x" + ch);
+                            AmLog.i(TAG, "ipq: labels now " + textsOf(rvFix, 24));
+                        } catch (Throwable t) {
+                            AmLog.i(TAG, "ipq: remeasure failed " + t);
+                        }
+                    }
+                });
             }
             // 从预热 fragment 里把 RecyclerView 摘出来后，AM 的 RecyclerView 可能还停在
             // 旧的 2772 测量尺寸/空绑定状态；重新挂一次 adapter 强制重绑，避免面板一片空白。
@@ -5822,10 +8006,73 @@ public class LandscapeCore {
             // 列表抢到手后不要立刻切 SONG：冷启动首开会打断队列页的首次布局/图片绑定。
             // 等侧栏里真的长出第一行再切，等待期间由全屏快照 + 占位字撑住。
             AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight());
+            styleQueueSections(rv);
+            // 1.6.31：每次打开打一行对号日志。退化时把这一行和好的一行并排看，
+            // 差在 items / kids / fragView 哪一项，就是漏还的那一处。
+            startFrostPoll(act);
+            final View rvDiag = rv;
+            final int diagSeq = ++sIpqSeq;
+            dec.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        Object qf = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+                        View fv = qf == null ? null : fragViewOf(qf);
+                        View sh = sIpqStickyRef == null ? null : sIpqStickyRef.get();
+                        AmLog.i(TAG, "diag open#" + diagSeq
+                                + " rv=" + rvDiag.getWidth() + "x" + rvDiag.getHeight()
+                                + " kids=" + (rvDiag instanceof ViewGroup
+                                ? ((ViewGroup) rvDiag).getChildCount() : -1)
+                                + " items=" + adapterItemCount(rvDiag)
+                                + " vis=" + rvDiag.getVisibility()
+                                + " reuse=" + sIpqPrewarmUsed
+                                + " frag=" + (qf == null ? "null"
+                                : Integer.toHexString(System.identityHashCode(qf)))
+                                + " synthetic=" + isSyntheticFragment(qf)
+                                + " fragView=" + (fv == null ? "null"
+                                : fv.getWidth() + "x" + fv.getHeight() + "/vis" + fv.getVisibility())
+                                + " sticky=" + (sh == null ? "null" : String.valueOf(sh.getVisibility()))
+                                + " labels=" + textsOf(rvDiag, 12));
+                        // 1.6.40：退化 = 列表只剩历史记录 + AM 的「队列中无音乐」占位，
+                        // 当前正在播的歌根本不在里面。这种实例不会自己刷新，只能重建。
+                        int items = adapterItemCount(rvDiag);
+                        String lab = textsOf(rvDiag, 16);
+                        if (items <= 3 && lab != null && lab.contains("队列中无音乐")
+                                && sIpqRepairs < 2 && sIpqOn) {
+                            sIpqRepairs++;
+                            AmLog.i(TAG, "diag open#" + diagSeq + " DEGENERATE items=" + items
+                                    + " -> rebuild #" + sIpqRepairs);
+                            ipqRebuildQueue(act, dec);
+                        }
+                    } catch (Throwable t) {
+                        AmLog.i(TAG, "diag open#" + diagSeq + " failed " + t);
+                    }
+                }
+            }, 500L);
         } catch (Throwable t) {
-            AmLog.e(TAG, "ipq attach FAILED", t);
+            AmLog.e(TAG, "ipq attach FAILED " + t, t);
             // 面板已经挂在 DecorView 上了，不能只把 sIpqOn 置 false 就走：
             // 那样会留下永久“载入播放队列…”的空白面板。
+            if (sIpqTries < 2 && act != null) {
+                final Activity retryAct = act;
+                final int retryToken = token;
+                sIpqTries++;
+                AmLog.i(TAG, "ipq attach retry #" + sIpqTries + " in 260ms");
+                try {
+                    if (dec != null) {
+                        dec.postDelayed(new Runnable() {
+                            public void run() {
+                                if (!sIpqOn) return;
+                                try {
+                                    ipqAttach(retryAct, retryToken);
+                                } catch (Throwable ignore) {
+                                }
+                            }
+                        }, 260L);
+                        return;
+                    }
+                } catch (Throwable ignore) {
+                }
+            }
             ipqShowQueueError("队列加载失败，请关闭面板后重试");
             sIpqOn = false;
         }
@@ -5870,6 +8117,27 @@ public class LandscapeCore {
     }
 
     /** 立刻搭起我们自己的深色侧栏（header + 列表槽），点下去就有 UI，不等 AM。 */
+    /** AM++（dev.amenhancer.module）的液态玻璃会在播放页塞一个 GlassHostView。
+     *  它在同一块区域也会做模糊/上色，我们再叠一层磨砂就是双重模糊，容易糊成一团。
+     *  这里只按类名探测，不依赖它的任何类（它改了我们也不至于崩）。 */
+    private static boolean hasGlassOverlay(View dec) {
+        try {
+            java.util.ArrayList<View> q = new java.util.ArrayList<View>();
+            q.add(dec);
+            int guard = 0;
+            while (!q.isEmpty() && guard++ < 6000) {
+                View v = q.remove(0);
+                String cn = v.getClass().getName();
+                if (cn.contains("GlassHostView") || cn.contains("amenhancer.glass")) return true;
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = 0; i < g.getChildCount(); i++) q.add(g.getChildAt(i));
+                }
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
     private static boolean ipqEnsurePanel(Activity a) {
         if (sIpqCol != null && sIpqCol.get() != null && sIpqOv != null && sIpqOv.get() != null) {
             return true;
@@ -5910,7 +8178,13 @@ public class LandscapeCore {
             android.widget.FrameLayout ov = new android.widget.FrameLayout(ctx);
             // 1.5.0：自绘侧栏直接用磨砂玻璃（当前封面模糊 + 压暗），取不到封面才退回灰渐变。
             float r = 24f * d;
-            if (!applyFrostedPanel(ov, act, r, d)) {
+            // 1.6.42：以前这里一看到 AM++ 有玻璃层就退回灰渐变，等下一个 tick 再把磨砂材质盖上去，
+            // 于是每次打开都先看到 1~2 秒的灰底。磨砂是不透明材质、画在 decor 最上层，
+            // 和底下有没有玻璃层无关，直接一次到位。
+            boolean glassPeers = hasGlassOverlay(dec);
+            boolean frosted = applyFrostedPanel(ov, act, r, d);
+            AmLog.i(TAG, "ipq: panel bg frosted=" + frosted + " glassPeers=" + glassPeers);
+            if (!frosted) {
                 android.graphics.drawable.GradientDrawable gd =
                         new android.graphics.drawable.GradientDrawable(
                                 android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
@@ -5953,45 +8227,9 @@ public class LandscapeCore {
             hdr.addView(title, new android.widget.LinearLayout.LayoutParams(0,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            android.widget.TextView clr = new android.widget.TextView(ctx);
-            clr.setText("清除");
-            clr.setTextColor(accent);
-            clr.setTextSize(15f);
-            clr.setPadding((int) (10f * d), (int) (10f * d), (int) (10f * d), (int) (10f * d));
-            clr.setOnTouchListener(new View.OnTouchListener() {
-                public boolean onTouch(View v, android.view.MotionEvent e) {
-                    int act = e.getActionMasked();
-                    if (act == android.view.MotionEvent.ACTION_DOWN
-                            || act == android.view.MotionEvent.ACTION_UP) {
-                        int[] loc = new int[2];
-                        v.getLocationOnScreen(loc);
-                        AmLog.i(TAG, "ipq: clear touch act=" + act
-                                + " raw=" + (int) e.getRawX() + "," + (int) e.getRawY()
-                                + " loc=" + loc[0] + "," + loc[1]
-                                + " size=" + v.getWidth() + "x" + v.getHeight()
-                                + " vis=" + v.getVisibility());
-                    }
-                    return false;
-                }
-            });
-            clr.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    ipqClearQueue(sActivity);
-                }
-            });
-            clr.post(new Runnable() {
-                public void run() {
-                    int[] loc = new int[2];
-                    clr.getLocationOnScreen(loc);
-                    AmLog.i(TAG, "ipq: clear bounds " + loc[0] + "," + loc[1]
-                            + " size=" + clr.getWidth() + "x" + clr.getHeight()
-                            + " shown=" + clr.isShown() + " clickable=" + clr.isClickable());
-                }
-            });
-            hdr.addView(clr, new android.widget.LinearLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-
+            // 1.6.45：去掉头部右侧的“清除”。列表里已经有一个“历史记录/清除”，两个同名按钮
+            // 作用域完全不同（一个是清空整个播放队列，一个是清历史），并排出现极易误触，
+            // 而且这个是自绘的，和原生那一行不是一个风格。关闭按钮保留。
             android.widget.TextView cls = new android.widget.TextView(ctx);
             cls.setText("✕");
             cls.setTextColor(sub);
@@ -6379,6 +8617,28 @@ public class LandscapeCore {
         // 先不揭真实左栏、也不撤快照：这一刻 AM 往往还是 QUEUE，揭开会露出队列页左半边。
         // ipqReassertSong 里会等 pane 真变 SONG 后再 ipqShowLiveLeft + ipqUnfreeze。
         try {
+            // 先把吸顶条按原位还回 AM 的队列视图，再归还列表。
+            try {
+                View sh = sIpqStickyRef == null ? null : sIpqStickyRef.get();
+                ViewGroup sp = sIpqStickyParent == null ? null : sIpqStickyParent.get();
+                if (sh != null) {
+                    if (sh.getParent() instanceof ViewGroup) ((ViewGroup) sh.getParent()).removeView(sh);
+                    if (sp != null) {
+                        int sidx = sIpqStickyIdx < 0 ? sp.getChildCount() : sIpqStickyIdx;
+                        sidx = Math.min(sidx, sp.getChildCount());
+                        if (sIpqStickyLp != null) sp.addView(sh, sidx, sIpqStickyLp);
+                        else sp.addView(sh, sidx);
+                        sp.requestLayout();
+                        AmLog.i(TAG, "ipq: sticky returned idx=" + sidx);
+                    } else {
+                        AmLog.i(TAG, "ipq: sticky parent gone, drop");
+                    }
+                }
+            } catch (Throwable ignore) {}
+            sIpqStickyRef = null;
+            sIpqStickyParent = null;
+            sIpqStickyIdx = -1;
+            sIpqStickyLp = null;
             View rv = findInsideNullable(sIpqCol == null ? null : sIpqCol.get());
             if (rv != null) {
                 View colv = sIpqCol == null ? null : (View) sIpqCol.get();
@@ -6390,6 +8650,12 @@ public class LandscapeCore {
                     if (sIpqRvLp != null) op.addView(rv, idx, sIpqRvLp);
                     else op.addView(rv, idx);
                     op.requestLayout();
+                    AmLog.i(TAG, "ipq: rv returned idx=" + idx + " to "
+                            + op.getClass().getSimpleName()
+                            + " items=" + adapterItemCount(rv)
+                            + " vis=" + rv.getVisibility());
+                } else {
+                    AmLog.i(TAG, "ipq: rv original parent gone, drop rv");
                 }
             }
             android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
@@ -6398,12 +8664,32 @@ public class LandscapeCore {
             }
             setPrewarmVisible(false);
             View qr = sIpqQRootRef == null ? null : sIpqQRootRef.get();
-            // 退出时不要把 AM 的队列 sheet 放回左栏（那会蓋住播放页，露出"继续播放"小卡）
-            if (qr != null) qr.setVisibility(View.INVISIBLE);
+            // 1.6.31：这里原来先把 ref 清空、再在下面那一段“还可见性”，所以那段永远不执行，
+            // 队列根关掉后一直停在 INVISIBLE——AM 自己的队列页也会跟着不见。
+            // 改成先还原、再丢引用；防误露靠 ipqHideQueueFragment 把 fragment view GONE。
+            if (qr != null) {
+                if (sIpqQRootVis >= 0) {
+                    if (qr.getVisibility() != sIpqQRootVis) qr.setVisibility(sIpqQRootVis);
+                    AmLog.i(TAG, "ipq: queue root restored vis=" + sIpqQRootVis);
+                } else {
+                    qr.setVisibility(View.INVISIBLE);
+                }
+            }
             sIpqQRootRef = null;
             sIpqQRootVis = -1;
             View hist = sIpqHist == null ? null : sIpqHist.get();
             if (hist != null && sIpqHistVis >= 0) hist.setVisibility(sIpqHistVis);
+            // 关闭时把我们 GONE 掉的原生队列 fragment view / 队列根都还原，
+            // 否则第二次“正常退出再打开”会借到一个 GONE 的视图，退化成没段头的老样子。
+            try {
+                View fv = sIpqFragViewRef == null ? null : sIpqFragViewRef.get();
+                if (fv != null && sIpqFragViewVis >= 0) {
+                    fv.setVisibility(sIpqFragViewVis);
+                    AmLog.i(TAG, "ipq: queue fragment view restored " + sIpqFragViewVis);
+                }
+            } catch (Throwable ignore) {}
+            sIpqFragViewRef = null;
+            sIpqFragViewVis = -1;
             ViewGroup panel = sIpqPanelRef == null ? null : sIpqPanelRef.get();
             if (panel != null) {
                 panel.setClipChildren(sIpqPanelClipC);
@@ -6420,6 +8706,7 @@ public class LandscapeCore {
         } catch (Throwable t) {
             AmLog.e(TAG, "ipq close FAILED", t);
         }
+        stopFrostPoll();
         sIpqOv = null;
         sIpqCol = null;
         sIpqClosing = false;
@@ -6589,6 +8876,7 @@ public class LandscapeCore {
         }
         logCfgOnce(activity);
         ensureDebugReceiver();
+        watchFragments(activity);
         maybeRefreshFrosted(activity);
         long nowMs = SystemClock.uptimeMillis();
         int nowOrientation = activity.getResources().getConfiguration().orientation;
@@ -6615,8 +8903,31 @@ public class LandscapeCore {
             sArtPatrolAt = nowMs;
             ipqPatrolArtwork(activity);
         }
+        // 1.6.47：面板没开的时候，横屏里右栏露出 AM 原生队列是"pane 残留"。
+        // 触发路径很固定：切后台 -> 我们按裸退流程转竖屏 -> 再转回横屏，AM 把上次的 QUEUE 选择恢复了。
+        // 这里做一次有节制的纠正：1.2s 一次，最多 4 次，回到 SONG 就清零。
+        if (!settling && mode() && sWant && !sIpqOn && isPlayerState(readState)) {
+            if (nowMs - sPaneGuardAt > 1200L) {
+                sPaneGuardAt = nowMs;
+                String pane = null;
+                try {
+                    pane = amppCurrentPaneName();
+                } catch (Throwable ignore) {
+                }
+                if ("SONG".equals(pane)) {
+                    sPaneGuardTries = 0;
+                } else if (pane != null && sPaneGuardTries < 4) {
+                    sPaneGuardTries++;
+                    AmLog.i(TAG, "pane guard: stuck at " + pane + " -> SONG try#" + sPaneGuardTries);
+                    try {
+                        ipqEnsureSongPane(Boolean.TRUE, "guard" + sPaneGuardTries);
+                    } catch (Throwable ignore) {
+                    }
+                }
+            }
+        }
         if (sHoldUntilMs > nowMs && mode() && sWant) {
-            if (readState == SHEET_EXPANDED) {
+            if (isPlayerState(readState)) {
                 uiTweak(activity);
                 queueTweak(activity);
             }
@@ -6628,7 +8939,7 @@ public class LandscapeCore {
         }
         if (sGrace) {
             long graceAge = SystemClock.uptimeMillis() - sGraceAtMs;
-            if (readState == SHEET_EXPANDED) {
+            if (isPlayerState(readState)) {
                 sGrace = false;
                 sOutStreak = 0;
                 AmLog.i(TAG, "resume -> still in player, keep landscape");
@@ -6651,7 +8962,7 @@ public class LandscapeCore {
             sGrace = false;
             AmLog.i(TAG, "resume -> no player page (state=" + readState + ")");
         }
-        if (readState == SHEET_EXPANDED) {
+        if (isPlayerState(readState)) {
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
             if (!sFrameWatching) startFrameWatch();
@@ -6660,7 +8971,7 @@ public class LandscapeCore {
         }
         boolean mode = mode();
         // 快路径：已经确认在播放页待过，现在掉出来了，220ms 后复查一次；仍不在就马上回正，不等 2 个 tick。
-        if (readState != SHEET_EXPANDED && sWant && mode && sWasExpanded && !sQuickPending
+        if (false && !isPlayerState(readState) && sWant && mode && sWasExpanded && !sQuickPending
                 && SystemClock.uptimeMillis() - sLandscapeAtMs > 2000L) {
             sQuickPending = true;
             if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
@@ -6674,7 +8985,7 @@ public class LandscapeCore {
         if (readState == SHEET_COLLAPSED || readState == SHEET_HIDDEN) {
             sArmed = true;
         }
-        if (readState == SHEET_EXPANDED && mode && sArmed) {
+        if (isPlayerState(readState) && mode && sArmed) {
             sOutStreak = 0;
             if (!sWant) {
                 AmLog.i(TAG, "enter player -> landscape");
@@ -6690,13 +9001,17 @@ public class LandscapeCore {
                 return;
             }
         }
-        if (readState == 2 || readState == 1 || readState == LANDSCAPE) {
+        // 1.5.2：这里必须用 isPlayerState。旧代码写 readState == LANDSCAPE(=6)，
+        // state 3（展开）会一路走到 sOutStreak++，日志实录「out of player streak=5 state=3」
+        // —— 人在播放页里被判成已离开，接着 scheduleLeave + 回竖屏。
+        if (isPlayerState(readState) || readState == 2 || readState == 1) {
             return;
         }
         sOutStreak++;
         AmLog.i(TAG, "out of player streak=" + sOutStreak + " state=" + readState + " want=" + sWant
                 + " sinceExpanded=" + (SystemClock.uptimeMillis() - sLastExpandedMs));
-        if (sOutStreak < 2) {
+        // 1.5.3：开关已经关了（sWant=false）就没必要再等第二个 tick 确认，直接回正，省 1 秒。
+        if (sOutStreak < 2 && sWant) {
             return;
         }
         if (sWant && mode() && SystemClock.uptimeMillis() - sLastExpandedMs < 1200L) {
@@ -6706,6 +9021,7 @@ public class LandscapeCore {
         sOutStreak = 0;
         sWasExpanded = false;
         if (sWant) {
+            if (SystemClock.uptimeMillis() - sEnterAtMs < 3000L) return;
             AmLog.i(TAG, "leave player (state=" + readState + ") -> schedule rotate back");
             scheduleLeave(readState);
             return;
@@ -6730,7 +9046,7 @@ public class LandscapeCore {
         if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
         final int from = fromState;
         sLeaveAttempts = 0;
-        postLeaveCheck(from, 420L);
+        postLeaveCheck(from, 240L);
     }
 
     private static void scheduleLeaveRetry() {
@@ -6744,13 +9060,17 @@ public class LandscapeCore {
                 sLeaveScheduled = false;
                 Activity a = sActivity;
                 if (a == null || !sWant) return;
+                if (bgLike()) {
+                    AmLog.i(TAG, "leave canceled: app in background (keep landscape)");
+                    return;
+                }
                 int st;
                 try {
                     st = readState(findBehavior(a));
                 } catch (Throwable t) {
                     return;
                 }
-                if (st == SHEET_EXPANDED || st < 0) {
+                if (isPlayerState(st) || st < 0) {
                     AmLog.i(TAG, "leave canceled: still in player (state=" + st + ")");
                     return;
                 }
@@ -6768,8 +9088,24 @@ public class LandscapeCore {
         }, delayMs);
     }
 
+    /** 1.6.51：还没真正回到前台（onPause 已到、或窗口没焦点）就当后台处理。 */
+    private static boolean bgLike() {
+        if (!sInFg || sPaused) return true;
+        Activity a = sActivity;
+        if (a == null) return true;
+        try {
+            if (!a.hasWindowFocus()) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /** 统一的“离开播放页”回正动作。 */
     private static void leaveNow(int st) {
+        if (bgLike()) {
+            AmLog.i(TAG, "leave aborted: background -> keep landscape");
+            return;
+        }
         Activity a = sActivity;
         sWant = false;
         sArmed = false;
@@ -6777,6 +9113,8 @@ public class LandscapeCore {
         sHoldUntilMs = 0L;
         sWasExpanded = false;
         sMissingFrames = 0;
+        sEntering = false;
+        // 1.5.2：离开播放页就把开关关掉（一次性）。开关留着开，下次进播放页就会自动横屏。
         if (mode()) setMode(false);
         try {
             restoreQueuePanel();
@@ -6798,7 +9136,7 @@ public class LandscapeCore {
         } catch (Throwable t) {
             return;
         }
-        if (st == SHEET_EXPANDED || st < 0) return;
+        if (isPlayerState(st) || st < 0) return;
         scheduleLeave(st);
     }
 
@@ -6887,6 +9225,7 @@ public class LandscapeCore {
 
     /** 新 Activity 首帧加一层旧窗口快照；900ms 后淡出，让 AM 自己的横屏首帧接上。 */
     private static void maybeAttachRotationSnapshot(final Activity a) {
+        if (sCurtainOff) return; // 1.5.0：旧窗口快照停用，黑屏的另一半来源
         if (!ROTATION_SNAPSHOT_ENABLED) return;
         if (a == null || !sWant) return;
         final android.graphics.Bitmap bmp = sRotationSnapshot;
@@ -6975,6 +9314,7 @@ public class LandscapeCore {
 
     /** 1.2.25：转之前先在旧 Activity 上铺纯黑，让系统 old-window snapshot 和卡片都是黑的。 */
     private static boolean showOldBlackCurtain(final Activity a) {
+        if (sCurtainOff) return false; // 1.5.0：黑幕停用。它就是视频里那块黑屏
         if (a == null || a.isFinishing()) return false;
         try {
             View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
@@ -7152,6 +9492,7 @@ public class LandscapeCore {
     }
 
     private static void maybeAttachRotationCover(final Activity a) {
+        if (sCurtainOff) return; // 1.5.0：黑幕停用
         if (!sRotationCoverArmed || a == null
                 || (!sWant && !sReturnTransition)) return;
         if (a.isFinishing()) return;
@@ -7200,7 +9541,7 @@ public class LandscapeCore {
                 long age = SystemClock.uptimeMillis() - attachedAt;
                 // 1.2.25：黑幕一直盖到播放页/封面真就绪，最多 6s；不再 1.2s 就撤。
                 // 1.3.1：回竖屏是补丁路径，最多只压 2.5s，避免又出现长时间黑屏。
-                long maxHold = sReturnTransition ? 2500L : 6000L;
+                long maxHold = sReturnTransition ? 1500L : 2600L; // 1.5.4：黑幕只负责盖住转屏那一瞬，别压太久
                 if (age < maxHold && (age < 500L || !rotationCoverReady(a))) {
                     overlay.postDelayed(this, 100L);
                     return;
@@ -7227,14 +9568,25 @@ public class LandscapeCore {
      *  1.2.27：之前等 SHEET_EXPANDED + artwork drawable，会把黑幕拖到 6~7 秒；
      *  实际播放页在 4 秒左右就已经可见，黑色方块背景也已经没了。 */
     private static boolean rotationCoverReady(final Activity a) {
+        if (sCurtainOff) return true;
         try {
             View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
             if (decor == null) return false;
             View host = findByIdName(decor, "player_fragments_host");
-            if (host == null || !host.isShown()
-                    || host.getWidth() < 10 || host.getHeight() < 10) return false;
+            if (host == null) {
+                // 7.1.0 起这个 id 可能改名/被合并：退一步看播放页 sheet 本身是否已经在窗口里，
+                // 免得黑幕一直判「没就绪」把屏压死成黑屏。
+                View sv = sSheetViewRef == null ? null : sSheetViewRef.get();
+                return sv != null && sv.isShown() && sv.getHeight() > 10;
+            }
+            if (!host.isShown() || host.getWidth() < 10 || host.getHeight() < 10) return false;
             View player = findByIdName(decor, "player_container");
-            if (player == null || player.getVisibility() != View.VISIBLE || !player.isShown()) {
+            if (player == null) {
+                // 7.1.0 上这个 id 取不到时，只要播放页容器已经铺开就算就绪，
+                // 否则黑幕会一直判「没就绪」压到 maxHold 才撤。
+                return host.getHeight() > decor.getHeight() / 3;
+            }
+            if (player.getVisibility() != View.VISIBLE || !player.isShown()) {
                 return false;
             }
             return true;
@@ -7303,6 +9655,7 @@ public class LandscapeCore {
         }
         sAppliedLandscape = true;
         sLandscapeAtMs = SystemClock.uptimeMillis();
+        sEnterAtMs = SystemClock.uptimeMillis();
         sMissingFrames = 0;
         startFrameWatch();
         if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
@@ -7320,6 +9673,8 @@ public class LandscapeCore {
 
     public static void forcePortrait(final Activity a) {
         AmLog.i(TAG, "forcePortrait\n" + AmLog.stack(10));
+        // 1.5.3：一旦决定回竖屏，进入宽限期就作废，别再用 sEntering 把后面的收起事件吞掉。
+        sEntering = false;
         if (a == null) return;
         final boolean fromLandscape;
         final boolean curtainAdded;
@@ -7365,6 +9720,7 @@ public class LandscapeCore {
                     } finally {
                         sRestoring = false;
                     }
+                    AmLog.i(TAG, "forcePortrait applied req=PORTRAIT ipqOn=" + sIpqOn);
                     sAppliedLandscape = false;
                     if (!fromLandscape) {
                         clearRotationSnapshot();
@@ -7410,27 +9766,245 @@ public class LandscapeCore {
         }, 500L);
     }
 
+    /** 已挂过 count/index 的数据源类（7.1.x 类名每版都会变，按实例类挂、每类一次）。 */
+    private static final java.util.HashSet<Class<?>> sHookedDsClasses = new java.util.HashSet<>();
+    private static boolean sLegacyDsHooked;
+
+    private static boolean hasMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                c.getDeclaredMethod(name, params);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** 7.1.x：类名可能整体换掉，从数据源里取一条真实行当模板，用它自己的类。 */
+    private static Class<?> resolveRowItemClass(Object source, ClassLoader cl) {
+        try {
+            return XposedHelpers.findClass("com.apple.android.music.model.CommonHeaderCollectionItem", cl);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object c = XposedHelpers.callMethod(source, "getItemCount");
+            int n = c instanceof Integer ? ((Integer) c).intValue() : 0;
+            for (int i = 0; i < Math.min(n, 8); i++) {
+                Object it = XposedHelpers.callMethod(source, "getItemAtIndex", i);
+                if (it != null && hasMethod(it.getClass(), "setSubTitle")) {
+                    AmLog.i(TAG, "row item class from template row: " + it.getClass().getName());
+                    return it.getClass();
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "resolveRowItemClass template failed: " + t);
+        }
+        return null;
+    }
+
+    /** 数据源：先按 7.0.x 的 fragment 字段拿，拿不到直接从列表 adapter 取（不认字段名）。 */
+    private static Object resolveDataSource(Object frag, View root) {
+        try {
+            for (Class<?> c = frag.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Object v;
+                    try {
+                        f.setAccessible(true);
+                        v = f.get(frag);
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                    if (v == null) continue;
+                    try {
+                        Object ds = XposedHelpers.callMethod(v, "getDataSource");
+                        if (ds != null && hasMethod(ds.getClass(), "getItemAtIndex", Integer.TYPE)) {
+                            AmLog.i(TAG, "dataSource via field " + f.getName() + " -> " + ds.getClass().getName());
+                            return ds;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            AmLog.i(TAG, "dataSource field scan failed: " + t);
+        }
+        try {
+            if (root instanceof ViewGroup) {
+                ViewGroup list = findList((ViewGroup) root);
+                if (list != null) {
+                    Object ad = XposedHelpers.callMethod(list, "getAdapter");
+                    if (ad != null && hasMethod(ad.getClass(), "getItemAtIndex", Integer.TYPE)) {
+                        AmLog.i(TAG, "dataSource via adapter -> " + ad.getClass().getName());
+                        return ad;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 7.1.0 把数据源搬进了混淆类，类名每版都可能变；
+     * 按实例反射取声明方法，一个类只挂一次，用 thisObject 过滤当前 sheet。
+     */
+    private static void ensureDataSourceHooks(Object source) {
+        if (source == null || sLegacyDsHooked) return;
+        Class<?> cls = source.getClass();
+        synchronized (sHookedDsClasses) {
+            if (sHookedDsClasses.contains(cls)) return;
+            java.lang.reflect.Method count = null;
+            java.lang.reflect.Method at = null;
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                if (count == null) {
+                    try {
+                        count = c.getDeclaredMethod("getItemCount", new Class<?>[0]);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (at == null) {
+                    try {
+                        at = c.getDeclaredMethod("getItemAtIndex", new Class<?>[]{Integer.TYPE});
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (count != null && at != null) break;
+            }
+            if (count == null || at == null) {
+                AmLog.i(TAG, "dataSource hooks skipped: " + cls.getName());
+                return;
+            }
+            try {
+                XposedHelpers.findAndHookMethod(count.getDeclaringClass(), "getItemCount", new Object[]{new XC_MethodHook() {
+                    protected void afterHookedMethod(XC_MethodHook.MethodHookParam param) {
+                        if (param.thisObject != sSource || sRowItem == null) return;
+                        Object r = param.getResult();
+                        if (!(r instanceof Integer)) return;
+                        int n = ((Integer) r).intValue();
+                        sOriginalCount = n;
+                        int i2 = n + 1;
+                        param.setResult(Integer.valueOf(i2));
+                        if (sLastLoggedCount != i2) {
+                            sLastLoggedCount = i2;
+                            AmLog.i(TAG, "itemCount " + n + " -> " + i2);
+                        }
+                    }
+                }});
+                XposedHelpers.findAndHookMethod(at.getDeclaringClass(), "getItemAtIndex", new Object[]{Integer.TYPE, new XC_MethodHook() {
+                    protected void afterHookedMethod(XC_MethodHook.MethodHookParam param) {
+                        if (param.thisObject != sSource || sRowItem == null || sOriginalCount < 0) return;
+                        Object a = param.args[0];
+                        if (a instanceof Integer && ((Integer) a).intValue() == sOriginalCount) {
+                            AmLog.i(TAG, "return row item for index " + a);
+                            param.setResult(sRowItem);
+                        }
+                    }
+                }});
+                sHookedDsClasses.add(cls);
+                AmLog.i(TAG, "dataSource hooks installed on " + count.getDeclaringClass().getName());
+            } catch (Throwable t) {
+                AmLog.e(TAG, "dataSource hooks FAILED on " + cls.getName(), t);
+            }
+        }
+    }
+
+    /* JADX INFO: Access modifiers changed from: private */
+    /** 7.1.0：状态字段改名后 onCreate 时可能读到 0/-1。只跳过明确收起/隐藏，未知就补挂一次。 */
+    static void onSheetViewReady(final Object frag, final View root, final ClassLoader cl) {
+        try {
+            int st = readState(findBehavior(activityOf(frag)));
+            if (st < 0 && sSheetKnown) st = sSheetState;
+            AmLog.i(TAG, "sheet shown state=" + st + " mode=" + mode());
+            if (st != SHEET_COLLAPSED && st != SHEET_HIDDEN) {
+                attachRow(frag, root, cl);
+                return;
+            }
+            if (st == SHEET_COLLAPSED) {
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    public void run() {
+                        try {
+                            int st2 = readState(findBehavior(activityOf(frag)));
+                            if (st2 < 0 && sSheetKnown) st2 = sSheetState;
+                            if (st2 != SHEET_COLLAPSED && st2 != SHEET_HIDDEN) {
+                                AmLog.i(TAG, "sheet retry attach state=" + st2);
+                                attachRow(frag, root, cl);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, 200L);
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "onSheetViewReady FAILED", t);
+        }
+    }
+
+    /** 结构特征：类名含 actionsheet，或者列表里已经是 CommonHeaderCollectionItem 行。 */
+    private static boolean looksLikeActionSheet(Object frag, View root) {
+        if (frag == null || root == null) return false;
+        try {
+            if (frag.getClass().getName().toLowerCase().contains("actionsheet")) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (!(root instanceof ViewGroup)) return false;
+            ViewGroup list = findList((ViewGroup) root);
+            if (list == null) return false;
+            Object ad = XposedHelpers.callMethod(list, "getAdapter");
+            if (ad == null) return false;
+            Object c = XposedHelpers.callMethod(ad, "getItemCount");
+            int n = c instanceof Integer ? ((Integer) c).intValue() : 0;
+            for (int i = 0; i < Math.min(n, 3); i++) {
+                Object it = XposedHelpers.callMethod(ad, "getItemAtIndex", i);
+                if (it != null && it.getClass().getName().contains("HeaderCollectionItem")) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /* JADX INFO: Access modifiers changed from: private */
     public static void attachRow(Object obj, View view, ClassLoader classLoader) {
         Drawable drawable;
         Object newInstance;
+        if (obj != null && obj == sSheetFrag && sRowItem != null) {
+            AmLog.i(TAG, "row already attached for this sheet");
+            return;
+        }
         try {
-            Object callMethod = XposedHelpers.callMethod(XposedHelpers.getObjectField(obj, "f"), "getDataSource", new Object[0]);
+            Object callMethod = resolveDataSource(obj, view);
             if (callMethod == null) {
                 AmLog.i(TAG, "no dataSource");
                 return;
             }
             String str = mode() ? "已开启" : "已关闭";
-            Class findClass = XposedHelpers.findClass("com.apple.android.music.model.CommonHeaderCollectionItem", classLoader);
+            Class findClass = resolveRowItemClass(callMethod, classLoader);
+            if (findClass == null) {
+                AmLog.e(TAG, "row item class not found", new Throwable("no class"));
+                return;
+            }
             try {
                 drawable = sAppCtx.getDrawable(sAppCtx.getResources().getIdentifier("ic_nowplaying_fullscreen_cast", "drawable", TARGET_PKG));
             } catch (Throwable th) {
                 drawable = null;
             }
-            if (drawable != null) {
-                newInstance = XposedHelpers.newInstance(findClass, new Object[]{ROW_TITLE, drawable});
-            } else {
-                newInstance = XposedHelpers.newInstance(findClass, new Object[]{ROW_TITLE});
+            newInstance = null;
+            try {
+                newInstance = drawable != null
+                        ? XposedHelpers.newInstance(findClass, new Object[]{ROW_TITLE, drawable})
+                        : XposedHelpers.newInstance(findClass, new Object[]{ROW_TITLE});
+            } catch (Throwable thCtor) {
+                AmLog.i(TAG, "row ctor (String,Drawable) failed: " + thCtor);
+            }
+            if (newInstance == null) {
+                try {
+                    newInstance = XposedHelpers.newInstance(findClass, new Object[]{ROW_TITLE});
+                } catch (Throwable thCtor2) {
+                    AmLog.e(TAG, "row ctor (String) failed", thCtor2);
+                    return;
+                }
             }
             try {
                 XposedHelpers.callMethod(newInstance, "setSubTitle", new Object[]{str});
@@ -7455,6 +10029,7 @@ public class LandscapeCore {
             sRowItem = newInstance;
             sOriginalCount = -1;
             sSheetFrag = obj;
+            ensureDataSourceHooks(callMethod);
             AmLog.i(TAG, "row item prepared: " + callMethod.getClass().getName());
             hookClick(view, obj);
             // 插入后强制列表重新量一次，避免行高按旧数据算（冷启动时最后一行被裁切就是这个原因）
@@ -7570,6 +10145,8 @@ public class LandscapeCore {
             sArmed = true;
             sOutStreak = 0;
             sWant = true;
+            sEntering = true;
+            sEnterAtMs = SystemClock.uptimeMillis();
             sHoldUntilMs = SystemClock.uptimeMillis() + 8000L;
             // 1.2.13：先真正关掉 ActionSheet，只留 50ms 让窗口移除，再转屏；比 1.2.12 少等 140ms。
             dismissActionSheet(activityOf, obj);
@@ -7885,17 +10462,33 @@ public class LandscapeCore {
     }
 
     /** 把面板换成磨砂玻璃；取不到封面时返回 false，由调用方退回原来的灰渐变。 */
+    /** 只负责“把材质建好并缓存”，不碰视图。预热阶段就是靠这个提前付掉构建成本。 */
+    private static android.graphics.drawable.Drawable.ConstantState ensureFrostedState(
+            Activity a, float radiusPx, float dpi, String why) {
+        if (a == null) return null;
+        String k2 = frostedKey(a);
+        String key = k2 + "|" + (int) radiusPx;
+        android.graphics.drawable.Drawable.ConstantState cs = sFrostState;
+        if (cs != null && key.equals(sFrostStateKey)) return cs;
+        long t0 = SystemClock.uptimeMillis();
+        cs = buildFrostedState(a, radiusPx, dpi);
+        sFrostState = cs;
+        sFrostStateKey = cs == null ? "" : key;
+        if (cs != null) {
+            // 建好了就等于已经应用到当前歌曲：不记这一笔，下一个 tick 会再建一遍（重复构建）。
+            sFrostApplyKey = k2;
+            sFrostApplyAtMs = SystemClock.uptimeMillis();
+            AmLog.i(TAG, "frosted material built key=" + key + " why=" + why
+                    + " cost=" + (SystemClock.uptimeMillis() - t0) + "ms");
+        }
+        return cs;
+    }
+
     private static boolean applyFrostedPanel(View v, Activity a, float radiusPx, float dpi) {
         if (v == null || a == null) return false;
         try {
-            String key = frostedKey(a) + "|" + (int) radiusPx;
-            android.graphics.drawable.Drawable.ConstantState cs = sFrostState;
-            if (cs == null || !key.equals(sFrostStateKey)) {
-                cs = buildFrostedState(a, radiusPx, dpi);
-                sFrostState = cs;
-                sFrostStateKey = cs == null ? "" : key;
-                if (cs != null) AmLog.i(TAG, "frosted material built key=" + key);
-            }
+            android.graphics.drawable.Drawable.ConstantState cs =
+                    ensureFrostedState(a, radiusPx, dpi, "open");
             if (cs == null) return false;
             android.graphics.drawable.Drawable d = cs.newDrawable(v.getResources());
             v.setBackground(d);
@@ -7932,18 +10525,128 @@ public class LandscapeCore {
     }
 
     /** 换歌时给已经开着的自绘面板换一张材质，1.2s 节流。 */
+    /** 当前封面 drawable 的身份。换歌时 AM 会把 artwork_image 的 drawable 换掉，这里据此立刻发现。 */
+    /* 1.6.58：这里原来每 120ms 对整棵 decor 做一次 DFS（findByIdName 每个节点都要
+     * Resources.getResourceEntryName，等于一秒上万次字符串分配全压在主线程），
+     * 面板开着时会有可感知的小卡顿。改成缓存封面 ImageView：
+     * 缓存只是捷径 —— 失效、强制刷新或读不到，都回落到原来那段整树查找，
+     * 取到的结果和 1.6.55 一模一样，最坏情况就是多跑一次 DFS。 */
+    private static java.lang.ref.WeakReference<View> sFrostArtRef;
+    private static int sFrostArtTick = 0;
+
+    private static int frostSourceId(Activity a) {
+        try {
+            View decor = a == null || a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor == null) return 0;
+            sFrostArtTick++;
+            boolean refresh = (sFrostArtTick % 8) == 0;   // 每 8 轮（约 1s）强制校准一次
+            View art = sFrostArtRef == null ? null : sFrostArtRef.get();
+            if (art != null && !art.isAttachedToWindow()) {  // 转屏/换页后旧引用立即作废
+                art = null;
+                sFrostArtRef = null;
+            }
+            if (art == null || refresh) {
+                View v = findByIdName(decor, "artwork_image");
+                if (!(v instanceof android.widget.ImageView)) v = findByIdName(decor, "fullplayerSongImage");
+                art = v instanceof android.widget.ImageView ? v : null;
+                sFrostArtRef = art == null ? null : new java.lang.ref.WeakReference<View>(art);
+            }
+            if (art instanceof android.widget.ImageView) {
+                android.graphics.drawable.Drawable dr = ((android.widget.ImageView) art).getDrawable();
+                return dr == null ? 0 : System.identityHashCode(dr);
+            }
+        } catch (Throwable ignore) {
+        }
+        return 0;
+    }
+
+    /**
+     * 1.6.43：面板开着时每 120ms 看一眼封面有没有换。
+     * 以前只能等 tick（横屏稳定后 1s 一轮）+ 1200ms 节流，换歌要等一两秒背景才跟上。
+     * 这里不等整轮 tick，直接把「封面换代 → 重建材质」的链路缩短到一两帧；
+     * 换完封面等 160ms 再取，避开 AM 自己的封面淡入，取到的就是新图。
+     */
+    private static void startFrostPoll(final Activity a) {
+        stopFrostPoll();
+        if (a == null || a.getWindow() == null) return;
+        final View dec = a.getWindow().getDecorView();
+        if (dec == null) return;
+        sFrostSrcId = frostSourceId(a);
+        sFrostPendingAt = 0;
+        sFrostPollRunnable = new Runnable() {
+            public void run() {
+                if (!sIpqOn || a.isFinishing()) {
+                    sFrostPollRunnable = null;
+                    return;
+                }
+                try {
+                    android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
+                    if (ov == null) {
+                        sFrostPollRunnable = null;
+                        return;
+                    }
+                    long now = SystemClock.uptimeMillis();
+                    int id = frostSourceId(a);
+                    if (id != 0 && id != sFrostSrcId) {
+                        sFrostSrcId = id;
+                        sFrostPendingAt = now;
+                    }
+                    if (sFrostPendingAt > 0) {
+                        long age = now - sFrostPendingAt;
+                        if (age >= 160L) {
+                            String before = sFrostApplyKey;
+                            float d = a.getResources().getDisplayMetrics().density;
+                            boolean ok = applyFrostedPanel(ov, a, 24f * d, d);
+                            if (ok && !before.equals(sFrostApplyKey)) {
+                                sFrostPendingAt = 0;
+                                AmLog.i(TAG, "ipq: frosted switched (artwork changed) lag=" + age + "ms");
+                            } else if (age > 1200L) {
+                                // 封面始终没到位（比如纯色封面取不到位图），放弃这一轮，别再空转。
+                                sFrostPendingAt = 0;
+                                AmLog.i(TAG, "ipq: frosted switch gave up after " + age + "ms");
+                            }
+                        }
+                    }
+                } catch (Throwable ignore) {
+                }
+                dec.postDelayed(this, 120L);
+            }
+        };
+        dec.postDelayed(sFrostPollRunnable, 120L);
+    }
+
+    private static void stopFrostPoll() {
+        if (sFrostPollRunnable == null) return;
+        try {
+            Activity a = sActivity;
+            View decor = a == null || a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (decor != null) decor.removeCallbacks(sFrostPollRunnable);
+        } catch (Throwable ignore) {
+        }
+        sFrostPollRunnable = null;
+        sFrostPendingAt = 0;
+    }
+
     private static void maybeRefreshFrosted(Activity a) {
         try {
-            android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
-            if (ov == null || a == null) return;
+            if (a == null) return;
             long now = SystemClock.uptimeMillis();
             if (now - sFrostApplyAtMs < 1200L) return;
+            android.widget.FrameLayout ov = sIpqOv == null ? null : sIpqOv.get();
+            if (ov == null) {
+                // 面板没开：把当前封面的材质先在后台时间线里建好（屏幕外预热的一部分），
+                // 点开面板时直接 newDrawable，不再现场模糊。
+                if (frostSource(a) == null) return;
+                sFrostApplyAtMs = now;
+                float d = a.getResources().getDisplayMetrics().density;
+                ensureFrostedState(a, 24f * d, d, "prewarm");
+                return;
+            }
             String key = frostedKey(a);
             if (key.equals(sFrostApplyKey)) return;
             sFrostApplyAtMs = now;
             float d = ov.getResources().getDisplayMetrics().density;
             if (applyFrostedPanel(ov, a, 24f * d, d)) {
-                sFrostApplyKey = key;
                 AmLog.i(TAG, "ipq: frosted material refreshed");
             }
         } catch (Throwable ignored) {
