@@ -1,3 +1,22 @@
+## 2.0.0
+
+自 1.3.2 起的大版本，横屏主流程重做，首次按 Apple Music **7.1.0** 实测通过。
+
+- 适配 Apple Music 7.1.0（versionCode 1635）：7.1.0 删掉了 `common.actionsheet.t` / `e`，把数据源搬进混淆类，`BottomSheetBehavior` 的 `state` 字段也改了名。入口不再按固定字段名判定，改为按实例形状识别，只跳过明确收起/隐藏的状态。宿主换个版本重排一遍名字也不会整条链断掉。
+- 切后台回来不再强制竖屏：不管队列面板开没开，从后台切回前台都保持横屏。
+- 修「切后台回来偶发变竖屏，再切横屏后队列列表整块顶到标题上」的布局错位。
+- 修闪退（一）：`You cannot start a load for a destroyed activity`。预热用的 RecyclerView 属于已销毁的 Activity，却被 addView 进新窗口，子 View 的 databinding 拿着死 Activity 去起 Glide。现在按 View 反查 Activity，已销毁的一律不挂，并加了按 Activity 的失效清理。
+- 修闪退（二）：`No view found for id … for fragment amland_prewarm`。转屏后 FragmentManager 会把我们的私有 fragment 从保存态里恢复回来，而容器 id 已经不存在了。现在过滤保存态里的预热 fragment，并在 `isChangingConfigurations` 时主动清理。
+- 修预热 fragment 泄漏：`commitNow` 被 R8 改成单字母方法名后按名字永远找不到，退回异步 commit 后同一帧就判失败，接着对已删的 fragment 重发 remove 事务，一路重试到底，每转一次屏就多留一个 fragment。现在按方法形状（0 参、返回 void）找 commitNow，删除事务只发一次，判据改成「是否真的还在 FragmentManager 列表里」；最后一轮仍拆不掉就直接 defuse（清子视图、清掉指向根视图的 View 字段）。
+- 磨砂背景取封面减负：原来每 120ms 在主线程对整棵 decor（约 960 个 View）做 DFS，每个节点都查一次资源名，一秒上万次字符串分配。现在缓存封面 View 并校验 `isAttachedToWindow`，每秒强制走一次原 DFS 校准，未命中完全回落原逻辑。
+
+已知遗留：
+
+- 打开队列面板的首帧仍可能抛一次 `Scrapped or attached views may not be recycled`，由 260ms 重试补挂，界面上看不到。
+- 无歌词的歌曲（AM 里没有歌词的那种）展开队列时左栏不会位移，封面和底部控件会被右栏盖住一部分。
+
+> `1.6.46`～`1.6.58` 是这一版的开发迭代，均未单独发行，内容已全部并入 2.0.0。其中 `1.6.56` / `1.6.57` 的无歌词让位方案试过后回滚，没有进入本版。
+
 ## 1.6.45
 
 - 去掉头部自绘的「清除」。列表里已有一个「历史记录 / 清除」（只清历史），两个同名按钮作用域
