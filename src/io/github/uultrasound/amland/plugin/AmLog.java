@@ -60,7 +60,12 @@ public final class AmLog {
      * 返回给用户看的路径；MediaStore 不可用时退到 App 外部目录。
      */
     public static String export(Context context) {
-        String name = "amland-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".log";
+        return export(context, "amland");
+    }
+
+    public static String export(Context context, String prefix) {
+        if (context == null) return null;
+        String name = prefix + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".log";
         String content = buildContent();
         String publicPath = writeDownloads(context, name, content);
         if (publicPath != null) {
@@ -119,6 +124,19 @@ public final class AmLog {
             return out.getAbsolutePath();
         } catch (Throwable t) {
             Log.e(TAG, "log export FAILED", t);
+            return null;
+        }
+    }
+
+    /**
+     * 崩溃兜底导出：把当前内存日志（含刚写入的堆栈）落到 Download/amland/crash-*.log。
+     * 由 LandscapeCore 安装的 UncaughtExceptionHandler 调用，必须在进程死之前同步写完。
+     */
+    public static String exportCrash(Context context) {
+        try {
+            return export(context, "crash");
+        } catch (Throwable t) {
+            Log.e(TAG, "crash export FAILED", t);
             return null;
         }
     }

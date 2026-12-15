@@ -40,18 +40,26 @@
 | 项目 | 要求 |
 | --- | --- |
 | Apple Music | **Google Play 版** `com.apple.android.music`，7.0.3（versionCode 1626）实测通过 |
-| 宿主框架 | AM++ 插件 SDK **v1**（`dev.amenhancer.module` 1.7.1 实测） |
+| 宿主框架 | AM++ 插件 SDK **v1**（`dev.amenhancer.module` 1.7.1 / 1.7.2 实测；1.7.3 及之后见下） |
 | 系统 | Android 8.0+（`minAndroidApi 26`），实测 Android 17 |
 | 分辨率 | 横屏宽度 2400 / 2712 / 3200 px 档位实测通过；横屏 `wdp < 600` 时宿主走手机版单栏布局，插件会跳过队列面板 |
 
 > AM++ 官方目前只适配 Google Play 版 Apple Music，本插件同样只保证 Play 版；其它渠道包（如国区/第三方分发）类名与资源可能不同，未做验证。
+
+### AM++ 1.7.3 及之后版本 —— 液态玻璃转屏崩溃
+
+- **与 Apple Music 版本无关，只看 AM++ 版本。** AM 7.0.3 配 AM++ 1.7.1 / 1.7.2 正常；换成 AM++ 1.7.3 及之后的任何版本，只要开着「播放页液态玻璃」，在播放页内横屏 → 竖屏必崩，**7.0.3 上同样复现**。也就是说降低 Apple Music 版本躲不掉，只有关液态玻璃或退回 AM++ 1.7.2 有效。
+- 不装本插件、只用系统级强制横屏同样复现，所以和插件无关。
+- 崩溃栈：`Unable to destroy activity` ← `handleRelaunchActivityInner` ← `FragmentContainerView.removeView` ← `dispatchDetachedFromWindow` NPE（null child），**栈里没有本插件的帧**。
+- 成因在 AM++ 的「平板播放器」改动：它把视图塞进 `FragmentContainerView`，转屏走 relaunch 销毁时宿主遍历子 View 做 remove，碰到已 detach 或 parent 不是自己的子 View 就 NPE。
+- 规避：关闭「播放页液态玻璃」，或留在 AM++ 1.7.1 / 1.7.2。**截至最新版仍未修复**，插件侧无法兜住。
 
 ### Apple Music 7.1.0 beta —— 当前版本未适配
 
 - **现在这条线（1.3.2）只测过 7.0.3。** 它是从 1.3.1 蓝本长出来的，不含 7.1.0 的任何入口修补。
 - 7.1.0 上的症状：竖屏播放页三点菜单里不会出现「横屏模式」。原因有两处 —— `common.actionsheet.t` / `common.actionsheet.e` 两个类被删、数据源搬到混淆类 `jh`；`BottomSheetBehavior` 的 `state` 字段从 `n0` 改名，旧逻辑读不到值、按 0 判成「已收起」，门禁直接跳过挂载。
 - 1.3.2 分支曾做过入口修补（门禁放宽成「只跳过明确收起/隐藏」、按实例反射挂 `getItemCount` / `getItemAtIndex`、200ms 补挂），但该分支连同 1.3.3~1.3.6 一起废弃，**未合并回当前线**。
-- 即便把入口补丁移植回来，7.1.0 上还有 AM++ 1.7.3 引起的转屏崩溃：`Unable to destroy activity` ← `handleRelaunchActivityInner` ← `FragmentContainerView.removeView` ← `dispatchDetachedFromWindow` NPE（null child），栈里没有插件的帧。1.7.3 的「平板播放器」改动会往 `FragmentContainerView` 里加视图，重建销毁时留下空子视图；**关掉液态玻璃可能避开，退回 1.7.2 也是一条路**。插件侧无法兜住。
+- 即便把入口补丁移植回来，还会撞上上面那节说的 AM++ 液态玻璃转屏崩溃（那个问题跟 7.1.0 无关，AM++ 1.7.3+ 在任何 AM 版本上都会犯）。
 - 结论：想用 7.1.0 = 先移植入口补丁（小改动，但要真机验证）+ 规避 AM++ 1.7.3 的崩溃。**目前没有实测组合**，别当已支持。
 
 ## 安装

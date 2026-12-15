@@ -69,6 +69,12 @@ public final class Env {
                 } catch (Throwable t) {
                     throw new RuntimeException(t);
                 }
+                // 1.6.48：before 里 setResult() 要能真的跳过原方法。
+                // 以前只有 after 会写回结果，before 里的 setResult 等于没写 —— 所有"拦掉这次调用"
+                // 的钩子（比如搬 RecyclerView 时跳过 onDetachedFromWindow 的回收）都从未生效过。
+                if (param.resultSet) {
+                    call.returnResult(param.result);
+                }
                 // 参数修改直接写回（SDK 的 getArguments() 是可变数组副本）
             }
 
