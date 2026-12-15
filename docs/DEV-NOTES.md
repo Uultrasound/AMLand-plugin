@@ -8,10 +8,10 @@
 
 | 项目 | 值 |
 | --- | --- |
-| 对外最新版 | `1.3.2`（tag `v1.3.2`，Release 2026-12-08） |
+| 对外最新版 | `2.0.0`（tag `v2.0.0`，Release 2026-12-15） |
 | 工作树 | 本地目录名是历史遗留（`AMLand-1.4.1-bgfix`），实际版本以 `plugin.json` 为准 |
-| 本地已构建未发布 | `1.3.3`（歌词下界改成实测，见下文） |
-| 基线组合 | Apple Music **7.0.3**（versionCode 1626）+ AM++ **1.7.1** |
+| 本地已构建未发布 | 无。`dist/amland-2.0.0.zip` 即 Release 资产，111,026 B，sha256 `26233758…dcf9` |
+| 基线组合 | Apple Music **7.1.0**（versionCode 1635）+ AM++ **1.7.5**（versionCode 125） |
 
 ### 版本号坑
 
@@ -19,14 +19,17 @@
 
 另一个坑：曾有过一个也叫 `1.3.2` 的包（85,615 B，入口修复版，随 1.3.3~1.3.6 一起废弃），和现在发布的 `1.3.2`（87,244 B）不是同一个东西。有人报 `1.3.2` 的问题，先问包大小。
 
-同理，现在这个未发布的 `1.3.3`（87,668 B）和旧树里废弃的 `1.3.3`（85,645 B）号相同、内容无关。
+`1.3.3` 那条线最终没有发行（87,668 B 那个包和旧树里废弃的 `1.3.3`（85,645 B）号相同、内容无关）。**2.0.0 是从 `1.3.1` 蓝本另起的一条线长出来的**（所以工作树叫 `1.4.1-bgfix`），1.3.3 的改动不在其中。
+
+`1.6.0`～`1.6.58` 同样是内部迭代号，**从未单独发行**，内容全部并入 `2.0.0`；其中 `1.6.56` / `1.6.57` 的无歌词让位方案试过后回滚，没有进入这一版。别再拿 1.6.x 当可下载版本对外说。
 
 ## 验证状态
 
 | 版本 | 状态 |
 | --- | --- |
 | 1.3.2 | 真机跑过（K80U / AM 7.0.3 / AM++ 1.7.1），横屏、队列、磨砂、换歌联动均确认 |
-| 1.3.3 | 仅构建通过，**未上机**。要分别在 AM++ 1.7.1 和 1.7.2 上各看一次——错位是在 1.7.1 上实测复现的，1.7.2 换了 LyricKt，行高行距不同，可能还有别的边界 |
+| 2.0.0 | 两台真机跑过（K80U 2772×1280 + 另一台 / AM 7.1.0(1635) / AM++ 1.7.5(125)）：横屏、队列面板、磨砂、切后台回来保持横屏、转屏反复不闪退、面板连开 7 次均 `items=106`，均确认 |
+| 1.3.3 | 未发行，仅构建通过。旧线遗留，勿再发布 |
 
 「构建通过」只代表 javac + D8 + zip 没报错，不代表能跑。上机最小检查：竖屏进播放页看菜单有没有「横屏模式」→ 转横屏 → 开队列看材质 → 连切三首看底色跟不跟 → 返回确认没黑幕 → 浅色模式进搜索页确认不整页发黑。
 
@@ -34,7 +37,7 @@
 
 | 问题 | 根因 | 现状 |
 | --- | --- | --- |
-| AM 7.1.0 beta 上菜单里没有「横屏模式」 | 新版删掉了 `common.actionsheet.t/e`，数据源搬到混淆类 `jh`；`BottomSheetBehavior.state` 字段从 `n0` 改名，旧逻辑读到 0 判成「已收起」，门禁直接跳过挂载 | 未适配。1.3.2 分支曾写过入口补丁，随废弃分支丢弃，未合并 |
+| AM 7.1.0 上菜单里没有「横屏模式」（1.3.x 时代） | 新版删掉了 `common.actionsheet.t/e`，数据源搬到混淆类 `jh`；`BottomSheetBehavior.state` 字段从 `n0` 改名，旧逻辑读到 0 判成「已收起」，门禁直接跳过挂载 | **2.0.0 已适配**：门禁不再按固定字段名判定，见上文锚点策略。仅 Play 版验证 |
 | 横屏歌词上下沿错位，最后一行只剩顶横 | 找不到翻译键（`tr=false`）时下界退回 `18.6% × 屏高`，在 K80U 上是 238px，正好切在一行字中间 | 1.3.3 已修（改成实测右下按钮排顶边），未发布 |
 | AM++ 1.7.3 及之后（含最新版，2026-12 确认未修）+ 开液态玻璃，播放页内横→竖闪退 | 1.7.3 的平板播放器往 `FragmentContainerView` 里加视图，销毁时留下空子视图 → `Unable to destroy activity`。栈里没有插件的帧 | 与 AM 版本无关：7.0.3 + 1.7.1/1.7.2 正常，但 7.0.3 + 1.7.3+ 一样崩，降 AM 版本躲不掉。不装本插件、仅系统强制横屏同样复现 → 与我们无关。插件侧兜不住。规避：关液态玻璃或退 1.7.2 |
 | 弹「冲突详情：多个注册可能修改同一目标 … Activity.onResume()」 | 我们和 AM++ 内置的 `hle.metadata-lifecycle.activity` 都 hook 了 `Activity.onResume` | 提示而已，关掉即可，不影响功能 |
@@ -52,6 +55,7 @@
 - `TransitionContainer` 重构版
 - 清队列逻辑：`header_queue_section` / `ACTION_CLEAR_QUEUE_SECTION` / `H0(0)`，任何版本都不要重新引入
 - 1.5.3 的宿主版本门禁（读 `versionCode` > 1626 就挡），代码已移除。要恢复只需三步：读 `PackageInfo` 缓存 `versionCode`、`attachRow` 里把副标题换成「未适配」、`toggle` 开头拦截并 Toast，约 20 行
+- **1.6.56 / 1.6.57 的「无歌词歌曲几何让位」**：量封面中心去位移 `player_container`，目标点按 `屏宽 × 0.235` 算错了（AM++ 自己的分栏是 4:3，正确值是 `2/7`），结果有歌词时也跟着动，而 `player_controls` 在播放页 fragment 之外根本没动。已整块删除，回滚后 `classes.dex` 与 1.6.55 逐字节一致
 
 ## 锚点策略
 
@@ -71,7 +75,8 @@
 
 按优先级，都不着急（作者在备考，7.1 正式版出来前不动）：
 
-- [ ] 发 1.3.3（歌词下界修复），上机验一遍再发
+- [ ] 消除打开队列面板首帧那条 `Scrapped or attached views may not be recycled`。1.6.44 / 1.6.48 / 1.6.49 三代屏蔽手段都没真正生效（没有 `rv: detach throwable swallowed` 日志佐证），现在靠 260ms 重试兜住
+- [ ] 无歌词歌曲展开队列时左栏不位移（右栏盖住封面和底部控件）。1.6.56 / 1.6.57 试过几何让位，已回滚；重做前先把 decor 下几层的 id + bounds 打出来，别再猜 `player_container` / `player_controls`
 - [ ] `BottomSheetBehavior` 状态改走 `getState()`，字段反射降级为兜底 —— 零风险
 - [ ] ActionSheet 不再认 FQCN，改 hook `Fragment#onViewCreated` + 按视图里的列表 id 筛选
 - [ ] 菜单行彻底模板化：取数据源里真实一行的 `getClass()` 当模板
@@ -87,6 +92,9 @@
 - `tick()` —— 500ms 主循环，内部调 `maybeRefreshFrosted`
 - `uiTweak` —— 歌词视口 `translationY` + `setClipBounds`，下界在 `lyricBottomTop`
 - `ipqEnsurePanel` —— 自绘队列面板
+- `dropPrewarmFragment0` / `issueRemoveTx` / `defusePrewarmFragment` —— 预热 fragment 的拆除链路（2.0.0）
+- `ensureFmSaveFilter` / `stripPrewarmFromState` —— 把 `amland_prewarm` 从 FragmentManager 保存态里剔掉，防转屏恢复时「找不到容器 id」
+- `frostSourceId` —— 每 120ms 取封面 View，现带 `sFrostArtRef` 缓存 + 每 8 轮一次原 DFS 校准
 - `styleNativeQueueMaterial` —— 原生 pane 材质，`fresh` 判定里比对 `sMatKey`
 - 磨砂材质全套集中在 `resetRow()` **之前**：`buildFrostedState` / `applyFrostedPanel` / `frostSource` / `frostBlur` / `boxBlurPass` / `frostedKey` / `coverSignature`
 
@@ -103,7 +111,7 @@ SDK=$HOME/.cache/amland/sdk \
 # 产物 dist/amland-<ver>.zip
 ```
 
-新工作树没有 `.cache`，**必须显式传 `AMPP_SRC`**，否则脚本会去 clone 一份。`versionName` 与 `versionCode` 必须同步（1.3.2 → 1302，1.3.3 → 1303）。
+新工作树没有 `.cache`，**必须显式传 `AMPP_SRC`**，否则脚本会去 clone 一份。`versionName` 与 `versionCode` 必须同步（1.3.2 → 1302、2.0.0 → 2000）。
 
 发布走「一次性 GitHub Actions workflow + CDN 预构建包」：GitHub connector 没有创建 Release/tag/asset 的能力，所以把源码包和 zip 传到 CDN，workflow 里下载、校验 sha256、`softprops/action-gh-release` 建 Release，跑完即弃。参考 `.github/workflows/publish-1.3.2.yml`。
 
