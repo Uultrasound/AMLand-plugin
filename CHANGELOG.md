@@ -1,3 +1,38 @@
+## 2.0.1
+
+性能修复，针对酷安反馈 / GitHub Issue #1「主页滑动卡顿」里已核实的部分；逻辑路径不变，只减掉无谓的主线程扫描。
+
+- 主页零重活：`tick()` 每 1.5s 一跳，以前不管在哪个页面都跑 `watchFragments` / `maybeRefreshFrosted` / `readState(findBehavior)`。现在只有播放页 sheet 可能展开、或横屏/转场/预热窗口还开着时才跑，停在主页、列表页直接返回。进播放页靠 `onSheetCall` 立即触发，不依赖 tick 发现。
+- 修 FragmentManager 缓存永远失效：`findActivityFragmentManager` 原来用 `beginTxMethod(...) != null` 校验缓存，但 7.1.0 的 FragmentManager 已被 R8 抹掉 `beginTransaction`（只剩 `findFragmentById` 形状），校验恒失败 → 每 tick 退化成 depth≤5 的字段 BFS + 逐个方法反射。改成与 `scanForFragmentManager` 同一套形状判定，并按类缓存结果。
+- detach 冻结加门：`ViewGroup.dispatchDetachedFromWindow` 原来是全局 hook，全 App 每个 ViewGroup 脱窗都要快照 + 置 0 + 反射重派。现在只在转屏/播放页/预热增删/销毁兜底窗口生效，主页切页、弹层不再被拦。
+- 菜单打开期间停重活：ActionSheet 打开时 tick 跳过 `uiTweak` / `queueTweak` / `ipqPatrolArtwork`，毛玻璃轮询降频到 300ms；关菜单或根视图离窗后自动恢复（15s 超时兜底）。`out of player streak` 日志只在 `sWant` 时打印，不再每 tick 刷环形缓冲。
+- 取消横屏的防御性小改（Issue 第 3 条，无崩溃栈佐证，只加防线）：`toggle` 包 try/catch；退出横屏改为先清状态 → 先关菜单 → 250ms 后再 `forcePortrait`；`dismissActionSheet` 不再 `dismiss()` + `dismissAllowingStateLoss()` 连调两次；`forcePortrait` 准备阶段失败不再放弃转屏，并补 `isDestroyed()` 判断。
+- 补上 `onStop` finishing 分支漏掉的 `setMode(false)`：以前进程正常结束前 `KEY_LAND` 残留 true，下次冷启动菜单显示「已开启」，第一下点击只是把它关掉、不转屏。
+
+- Issue 第 4 条（音量条与随机/循环按钮重叠）按分辨率适配：报告者为 OnePlus 13（3168×1440 / 560dpi = 横屏 905×411dp），播放页 `controls` 块高度是屏幕高度的 34.5%（不是固定 dp），这块比 1280 高 / 520dpi 的 K80U（853×394dp）高约 6dp，居中约束的播放行/随机循环行相对底边实际更低，固定 dp 位移后音量条顶进了那一行。新增 `guardVolumeClearance`：位移应用后按真实窗口坐标量「播放行/随机循环行底边 vs 音量条顶边」，间距 < 4dp 就把这几行往上抬回 4dp；K80U / K40S 间距足够时不做任何改动（同时兜底音量条越过底部安全区的情况），命中时会打 `guard volume:` 日志。
+
+- 修复冷启动直接恢复在播放页时「横屏模式显示已开启却保持竖屏、点一下像没反应」：`sArmed` 只在看到过收起态（4/5）时才置位，冷启动直接展开（3）从没经过 4/5，tick 的「进入播放页自动横屏」分支进不去；若展开回调到达时 `sActivity` 还没就绪，`sWant` 置了 true 也再没人转屏。结果菜单里「横屏模式 已开启」但画面竖屏，第一次点击走到关闭分支（`forcePortrait` 对竖屏无效）看起来就是无反应，再点一次（已关闭→开启）才转。现在展开回调与 tick 看到播放页态都会补 `sArmed = true`。
+
+- 横屏开关是一次性的（恢复 1.5.2 语义）：只有用户在三点菜单里点「横屏模式」才转横屏，离开播放页（`leaveNow`）、退出（finishing / 裸退）都会把开关关掉。另加保险：进程首次 `init` 时若发现 `KEY_LAND` 残留 true 且当前不在横屏配置，直接归零——上次被划掉/杀掉没走到清理时，菜单会显示「已开启」，点一下反被关掉不转屏，看起来就是「点了没反应」。撤回之前误加的「进播放页自动横屏」。
+
+- 修「杀进程重开后点横屏模式没反应」的根因：日志实录插件日志出现在界面之前，但 `Activity#onCreate/onResume` 回调一次都没到（AM++ 懒加载，Activity 已存在），于是 `sActivity` 一直是 `null`、`sInFg` 一直是 `false`——展开回调里 `activity != null` 不成立转不了屏，点击时 `toggleInner` 拿不到 Activity 也会误走「关闭」分支。现在：① `activityOrAdopt()` 用反射问 `ActivityThread.mActivities` 要当前 Activity（框架类不混淆），在 `onSheetCall`、tick、`toggleInner` 都用它兜底；② 从菜单/播放页拿到的任意 View 反推 Activity 补进 `sActivity`（`adoptActivityFrom`），tick 在窗口有焦点时自补前台状态。开关只在用户点菜单时变，不自动横屏。
+
+- 去掉 AM++ 管理器里的「冲突详情」提示：原来全局 hook `Activity.onResume` / `Activity.onPause`，AM++ 内置 `hle.metadata-lifecycle.activity` 也挂这两个方法。现在改用 `Application.registerActivityLifecycleCallbacks`，进程内所有 Activity 照样回调（逻辑体原样搬过去：`handleActivityResumed` / `handleActivityPaused`），不再占这两个生命周期钩子；`onCreate`（转屏重建兜底）与 `onStop` 钩子保留。
+
+- 预热容器加「必须已挂到窗口」校验（Issue 评论反馈 `No view found for id … tag=amland_prewarm` 闪退）：`prewarmQueue` 选容器时要求 `parentView.isAttachedToWindow()`，否则退回 decor；decor 也没挂上就放弃这次预热；`addView` 后若 `root.isAttachedToWindow()` 仍为 false（脱窗的残留视图），立即移除并中止。配合 2.0.0 已有的「保存态剔除预热 fragment」兜底，避免容器 id 在 decor 里找不到时崩掉。
+
+- 修「取消横屏时闪退」（Issue 第 3 条）的触发路径：注入行是菜单最后一行，旧 `hookClick` 只在菜单打开后 60ms×20 次内找行；横屏菜单矮、注入行不在首屏时永远挂不上点击，滑到底再点就走 AM 原生点击（按行号索引它自己的列表，越界）直接崩。现在 `attachRow` 额外挂 `RecyclerView.OnChildAttachStateChangeListener`（动态代理）：任何行一 attach 到窗口、`containsText(ROW_TITLE)` 命中就 `setOnClickListener → toggle`（`menu list attach-hook installed` 日志）；菜单打开期间 tick 再兜底调用 `ensureRowClick` 重挂一次（防 rebind 换回 AM 的监听）。原首屏轮询保留。
+
+- 修主页门控失效（16:48 日志实录）：冷启动停在主页、从没打开过播放页时 `onSheetCall` 一次都不来，`sSheetKnown` 一直是 false，`tickNeedsHeavyWork` 开头的 `if (!sSheetKnown) return true` 让主页每 1.5s 照跑 `watchFragments`（walkFm 反射）/ `maybeRefreshFrosted`（毛玻璃预热）/ `findBehavior`（scanBehavior 全树）——和 2.0.0 卡顿一个样。改成未知态只做低频兜底（每 4 跳 ≈ 6s 一次），进播放页仍由 `onSheetCall` 立即触发。
+
+- 修转屏后展开队列「队列加载失败」（16:52 日志实录）：`findActivityFragmentManager` 的按类缓存（`sFmOkClass`）只校验类形状，转屏重建后旧 FM 已 `destroyed` 但类一样，缓存直接命中旧 FM → prewarm 拿到旧 FM 的 fragment 列表（只有 MusicContentFragment）找不到 `PlayerMainFragment`，commit 报 `FragmentManager has been destroyed`，预热 fragment 永远没有 view → 面板空 → watchdog 弹「队列加载失败」。现在缓存同时绑定 Activity（`sFmActRef`），Activity 不一致就重新扫；`resetStaleAfterDecorChange` 里也清掉 `sFmRef`/`sFmActRef`。
+
+- 修「退出横屏回主页后滑动又卡」（16:58 日志实录）：`activity stopped (bald exit)` 把 `sSheetKnown` 清成 false，回前台 `sGrace=true`；tick 在未知态 `if (readState < 0) return;` 提前返回，把 `sGrace` 卡死在 true。结果 `detachFreezeGate()` 恒真，主页每个 ViewGroup 脱窗都做快照+反射重派，且 tick 门控每跳都放行。现在未知态超过 1.5s 也会清掉 `sGrace`；`detachFreezeGate` 的 `sGrace` 改成带 1.5s 时限；未知态兜底扫描从每 4 跳（6s）放宽到每 8 跳（12s）。
+
+未包含：
+
+- Issue 附带的整包 patch 未直接合入（其中重写了 `hookClick` 点击挂载路径，且 detach 冻结的计数还原条件有风险）。
+
 ## 2.0.0
 
 自 1.3.2 起的大版本，横屏主流程重做，首次按 Apple Music **7.1.0** 实测通过。
