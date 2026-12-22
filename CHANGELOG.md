@@ -1,3 +1,11 @@
+## 2.0.3
+
+修「点 AM 设置 / 转屏重建后闪退」：`java.lang.IllegalStateException: Expected AndroidViewHolder to be attached when observing reads.`
+
+- 根因在 1.6.36 加的 detach 冻结：`ViewGroup.dispatchDetachedFromWindow` before hook 会把子视图快照出来、把 `mChildrenCount` 置 0、再手动对每个子 View 反射调 `dispatchDetachedFromWindow`，结束后还原计数。它绕过了 ViewGroup 自己的 detach 记账——Compose 的 `AndroidViewHolder.onDetachedFromWindow` 被额外调一次时从 snapshotObserver 摘观察者会抛 `IllegalStateException`；hook 把这次异常吞掉（日志 `detach: child threw xb0 IllegalStateException`）后状态已不一致，紧接着 `FragmentContainerView.removeView` 正常 detach 同一个 View 再抛一次，异常没人接，进程崩溃。17:32 / 17:41 / 17:50 三次崩溃栈和日志完全一致。
+- 修复：去掉手动重派 detach 与 `mChildrenCount` 置 0/还原，只保留 `sanitizeHoles` 压实 null 空洞，detach 交回框架原生流程。
+- **横屏底部控件偶发压到音量条**：`tuneLandscapeSpacing` 的签名缓存以前只看屏幕/容器宽度，首次算完后「无损」徽标异步出现（或人声分离插件注入 UI）把 controls 往下挤不会触发重算，`guardVolumeClearance` 不再执行。现在把 `controls`/`player_controls`/`play_pause` 的实时高度、top、子 View 数量纳入签名，布局一变就重新测量并补位。
+
 ## 2.0.2
 
 修 2.0.1 发布后 Issue #1 复测反馈的两处问题。

@@ -337,30 +337,13 @@ public class LandscapeCore {
                                         (android.view.ViewGroup) p.thisObject;
                                 sDetachGroups.add(vg);
                                 sanitizeHoles(vg, "dispatch");
-                                int n = vg.getChildCount();
-                                if (n <= 0) return;
-                                View[] snap = new View[n];
-                                for (int i = 0; i < n; i++) snap[i] = vg.getChildAt(i);
-                                sDetachSnaps.add(new Object[]{vg, snap, Integer.valueOf(n)});
-                                setChildCount(vg, 0);
-                                int dispatched = 0;
-                                for (int i = 0; i < snap.length; i++) {
-                                    View c = snap[i];
-                                    if (c == null || !c.isAttachedToWindow()) continue;
-                                    try {
-                                        XposedHelpers.callMethod(c, "dispatchDetachedFromWindow");
-                                        dispatched++;
-                                    } catch (Throwable t) {
-                                        AmLog.i(TAG, "detach: child threw "
-                                                + c.getClass().getName()
-                                                + " " + t.getClass().getSimpleName());
-                                    }
-                                }
-                                if (sLogDetach) {
-                                    AmLog.i(TAG, "detach: frozen " + vg.getClass().getSimpleName()
-                                            + "#" + Integer.toHexString(System.identityHashCode(vg))
-                                            + " kids=" + n + " dispatched=" + dispatched);
-                                }
+                                // 2.0.3：删掉「快照 + 把 mChildrenCount 置 0 + 手动对每个子 View
+                                // 反射调 dispatchDetachedFromWindow」那套冻结。它会绕过 ViewGroup
+                                // 自己的 detach 记账：Compose 的 AndroidViewHolder 在 onDetachedFromWindow
+                                // 里要从 snapshotObserver 摘观察者，被我们提前/额外调一次后直接抛
+                                // IllegalStateException（Expected AndroidViewHolder to be attached...），
+                                // 我们在这里吞掉后 FragmentContainerView.removeView 正常 detach 又抛一次，
+                                // 进程崩溃（点 AM 设置/转屏重建后必现）。现在只压实 null 空洞，detach 交给框架。
                             } catch (Throwable t) {
                                 AmLog.i(TAG, "detach: freeze failed " + t);
                             }
@@ -376,15 +359,7 @@ public class LandscapeCore {
                                 if (n > 0) sDetachGroups.remove(n - 1);
                             } catch (Throwable ignore) {
                             }
-                            try {
-                                int n = sDetachSnaps.size();
-                                if (n > 0) {
-                                    Object[] e = sDetachSnaps.remove(n - 1);
-                                    setChildCount((android.view.ViewGroup) e[0],
-                                            ((Integer) e[2]).intValue());
-                                }
-                            } catch (Throwable ignore) {
-                            }
+                            // 2.0.3：mChildrenCount 不再被我们改动，无需还原。
                         }
                     });
             AmLog.i(TAG, "watcher: detach freeze installed");
@@ -2010,10 +1985,22 @@ public class LandscapeCore {
                     : a.getResources().getDisplayMetrics().heightPixels;
             View pc0 = id(a, "player_container");
             View lyr0 = id(a, "lyrics_main_content");
+            // 2.0.3：签名以前只看屏幕/容器宽度，第一次算完后「无损」徽标异步出现、或人声分离等
+            // 插件往播放页插 UI 把 controls 往下挤，都不会触发重算，guardVolumeClearance 也就
+            // 不再跑 → 偶发压到音量条。现在把 controls/player_controls/play_pause 的实时几何
+            // 和孩子数纳入签名，布局一变就重算。
+            View ctl0 = id(a, "controls");
+            View pctl0 = id(a, "player_controls");
+            View pp0 = id(a, "play_pause");
             int sig = screenW * 31 + screenH * 7
                     + (pc0 == null ? 0 : pc0.getWidth() * 17)
                     + (lyr0 == null ? 0 : lyr0.getWidth() * 3)
                     + (sIpqOn ? 1 : 0);
+            sig = sig * 31 + (ctl0 == null ? 0 : ctl0.getHeight() * 131 + ctl0.getTop() * 7
+                    + (ctl0 instanceof android.view.ViewGroup ? ((android.view.ViewGroup) ctl0).getChildCount() * 17 : 0));
+            sig = sig * 31 + (pctl0 == null ? 0 : pctl0.getHeight() * 137 + pctl0.getTop() * 11
+                    + (pctl0 instanceof android.view.ViewGroup ? ((android.view.ViewGroup) pctl0).getChildCount() * 19 : 0));
+            sig = sig * 31 + (pp0 == null ? 0 : pp0.getTop() * 13 + pp0.getHeight() * 23);
             if (sig == sSpacingSig) return;
             sSpacingSig = sig;
             java.util.ArrayList<View> all = new java.util.ArrayList<View>();
