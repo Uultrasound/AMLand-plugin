@@ -23,7 +23,12 @@ jobs:
 
       - name: Apply AMLand 2.0.6 source
         run: |
-          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/9QwPVg8qCn" -o /tmp/amland-2.0.6-source.zip
+          fetch() {
+            url="$1"; out="$2"
+            wget -4 -O "$out" --tries=8 --timeout=45 --waitretry=3 "$url" || \
+            curl -4 -L --fail --http1.1 --connect-timeout 20 --max-time 300 --retry 10 --retry-all-errors --retry-delay 5 "$url" -o "$out"
+          }
+          fetch "https://aka.doubaocdn.com/s/9QwPVg8qCn" /tmp/amland-2.0.6-source.zip
           echo "dcbd00085ec4958c734d6acb75779764569b9e424a1f83396ebdc9ad33a1b3b4  /tmp/amland-2.0.6-source.zip" | sha256sum -c -
           rm -rf /tmp/amland-2.0.6-source
           mkdir -p /tmp/amland-2.0.6-source
@@ -36,13 +41,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add plugin.json CHANGELOG.md README.md src docs
           git commit -m "release: AMLand 2.0.6 source [skip-release]" || true
-          git pull --rebase origin main
           git push origin HEAD:main
 
       - name: Download prebuilt plugin
         run: |
+          fetch() {
+            url="$1"; out="$2"
+            wget -4 -O "$out" --tries=8 --timeout=45 --waitretry=3 "$url" || \
+            curl -4 -L --fail --http1.1 --connect-timeout 20 --max-time 300 --retry 10 --retry-all-errors --retry-delay 5 "$url" -o "$out"
+          }
           mkdir -p dist
-          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/XQ6IJN8XzN" -o dist/amland-2.0.6.zip
+          fetch "https://aka.doubaocdn.com/s/XQ6IJN8XzN" dist/amland-2.0.6.zip
           echo "9c9b879992d9d55b22ea9f50cb86d85f1f4fcdb17e7dc4824387b097790b4012  dist/amland-2.0.6.zip" | sha256sum -c -
           test -s dist/amland-2.0.6.zip
 
