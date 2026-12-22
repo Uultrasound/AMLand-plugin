@@ -1,3 +1,24 @@
+## 2.0.6
+
+修 18:51:13 退出播放页回竖屏时（`returnTransition=true`，Activity relaunch）在 `MainActivity.onDestroy` 抛出的 `ViewGroup.dispatchDetachedFromWindow` NPE：
+
+- 2.0.3 去掉 detach 快照冻结后，`dispatchDetachedFromWindow` 里的 `removeView` 又能在遍历过程中把 `mChildren` 前移、留 null 空洞；18:51:13 日志里 `watcher: removeView ... REMOVE-DURING-DETACH` 刷了一串（Compose `onDetachedFromWindow`、`TabletTranslationGlassSession.close` 等），随后栈在 `FragmentContainerView.removeView → ViewGroup.removeViewInternal → ViewGroup.dispatchDetachedFromWindow:4159` 踩到 null 子 View。
+- 现在 `ViewGroup.removeView / removeViewAt / removeAllViews / removeViews / removeViewInLayout / removeAllViewsInLayout / removeViewInternal` 在父容器正处于 detach 遍历时直接 `setResult(null)` 跳过，不动树结构；该子 View 随后仍由父容器自己的 detach 循环正常 detach 一次，不再引入 2.0.3 那种手动快照的双重 detach。其它时机的删除完全原样执行。
+
+## 2.0.5
+
+兜底 18:34:01 人声分离按钮触发的 Apple Music 原生 NPE：
+
+- 18:34 切换人声衰减时，`LocalMediaPlayerController.setVocalAttenuationMode(mode=0)` 后，AM 原生 `VocalAttenuationControl.p` → `PlayerLyricsViewFragment.C2` 回调执行 `FullWidthAlphaGradientFlexboxLayout$a.b(colors,...)`；此时 `FullWidthAlphaGradientFlexboxLayout.T.get(0)` 为 null（渐变 mask 表尚未生成或被清空），主线程直接 `NullPointerException`。栈里没有 AMLand 帧，是宿主 7.1.0 在「歌词渐变布局还没初始化完就点人声衰减」时的空指针。
+- 2.0.5 在 `FullWidthAlphaGradientFlexboxLayout.w()` 后加保护：7.1.0 里字段 `T/U` 被混淆为 `N/O`、mask 构造器为 `(outer,0,0,0,0)`，钩子不写死字段名，遍历两个 SparseArray，若 `get(0)` 为空就补一个高度为 0 的占位 mask，真实 flexLines 生成后会被原生 `w()` 正常覆盖；人声衰减开关本身仍走原逻辑，不拦截点击、不吞异常。日志会打 `vocal gradient guard hooked=1` 与首次修复记录。
+
+## 2.0.4
+
+修 18:22:58 复现的 2.0.3 回归：打开队列先闪原生列表、卡一下再恢复，以及横屏歌词视口偶发上移。
+
+- **点队列闪原生 UI + 卡顿**：`autoCaptureQueue` 在 `sIpqPrewarmWait=true`（预热还没就绪）时仍会 `findByIdName` 抓到原生隐藏队列的 `queue_main_content`，搬到右栏打出 `ipq: rv re-attached`；随后预热完成再把自绘列表挂上去，中间 200ms 的主线程 `commitNow` 就是“卡一下”。现在等待预热期间禁止 `autoCaptureQueue`，`collectByIdName` 也跳过 `amland_prewarm` 子树（预热根虽然平移到屏幕外，但 `isShown()` 仍为 true，之前 `findRightQueue` 会把它当右栏原生列表去刷材质）。预热延迟从旋转后 2.8s 降到 0.9s，减少点击时还没预热的竞态。
+- **歌词视口偶发上移**：`lyricBottomTop` 的 `controls` 分支在横屏下可能拿到不可见或 0 尺寸的 `controls`，之前只按 height 回退 `player_controls`，失败后走全树扫描；扫描只判断 `cx >= 0.55W`，没有检查 x 是否在屏内，且没排除预热/队列悬浮层。预热队列根被 `translationX` 推到屏幕外，`isShown()` 还是 true，里面的可点控件参与了右下按钮探测，导致 `lyric bottom top` 在 957/1040 之间跳、歌词视口被随机压高（18:22:53→59 日志中 `clipBot` 1227→1144）。现在优先按 `isShown + height>0 + top>0.4H` 选 `controls`/`player_controls`，全树扫描排除 `amland_prewarm` 与队列面板/悬浮层，并要求候选 x 真在屏幕内；`findTranslate` 同样加屏幕边界与浮层排除。
+
 ## 2.0.3
 
 修「点 AM 设置 / 转屏重建后闪退」：`java.lang.IllegalStateException: Expected AndroidViewHolder to be attached when observing reads.`

@@ -49,7 +49,7 @@ public class LandscapeCore {
     /** iPad 方案：把播放页宿主放宽到整屏（和 dock 互斥，先只留一个开着）。 */
     private static final boolean QUEUE_WIDEN_ENABLED = false;
     /** 横屏落地后先让 AM 自己画完首帧，再开始建队列预热，避免 280ms 的 doFrame 抢在转场里。 */
-    private static final long PREWARM_AFTER_LANDSCAPE_MS = 2800L;
+    private static final long PREWARM_AFTER_LANDSCAPE_MS = 900L;
     /** 1.2.11：旧窗口快照在 AM 的 relaunch/方向时序下会变成横条或抓到旧主页，先关闭。 */
     private static final boolean ROTATION_SNAPSHOT_ENABLED = false;
     /** 1.3.1：回竖屏没有 ActionSheet 要关，黑幕合成等待比进横屏短；仅这一处提速。 */
@@ -182,6 +182,90 @@ public class LandscapeCore {
      * 之所以要这个：真机 adb 掉线抓不到 logcat，而「横屏从菜单切回竖屏就闪退」到底崩在谁家，
      * 只有拿到栈才能定论——栈里有 io.github.uultrasound.amland 的帧才是我们的锅。
      */
+    /**
+     * 2.0.5：兜底 Apple Music 7.1.0 的人声衰减切换 NPE。
+     * 点击人声按钮时 PlayerLyricsViewFragment 回调会取
+     * FullWidthAlphaGradientFlexboxLayout.T.get(0) 并调用 a.b(colors,...)；
+     * 如果渐变布局的 mask 表还没生成（w() 时 flexLines 为空或被 v() 清空），
+     * get(0) 为 null 直接把主线程崩掉。这里在 w() 之后保证 key=0 至少有一个
+     * 占位 mask（rect 高度为 0，不参与绘制），等真实 flexLines 生成后由原 w()
+     * 覆盖；点的仍是原生逻辑，人声开关照常生效。
+     */
+    private static boolean sVocalGuardOn = false;
+    private static boolean sVocalGuardLogged = false;
+    private static void installVocalGradientGuard(ClassLoader cl) {
+        if (sVocalGuardOn) return;
+        sVocalGuardOn = true;
+        try {
+            Class<?> grad = Class.forName(
+                    "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout",
+                    false, cl);
+            Class<?> mask = Class.forName(
+                    "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout$a",
+                    false, cl);
+            // 7.1.0：内部类 a 的构造器是 (outer, a, b, c, d)，字段 T/U 被混淆成 N/O；
+            // 旧版是 (a,b,c,d) + this$0。这里按签名找，不写死字段名。
+            java.lang.reflect.Constructor<?> maskCtor = null;
+            for (java.lang.reflect.Constructor<?> c : mask.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length == 5 && pt[0].isAssignableFrom(grad)
+                        && pt[1] == Integer.TYPE && pt[2] == Integer.TYPE
+                        && pt[3] == Integer.TYPE && pt[4] == Integer.TYPE) {
+                    maskCtor = c;
+                    break;
+                }
+            }
+            if (maskCtor == null) {
+                throw new NoSuchMethodException("mask ctor (outer,int,int,int,int) not found");
+            }
+            maskCtor.setAccessible(true);
+            final java.lang.reflect.Constructor<?> ctor = maskCtor;
+            final java.util.List<java.lang.reflect.Field> arrays = new java.util.ArrayList<>();
+            for (java.lang.reflect.Field f : grad.getDeclaredFields()) {
+                if (android.util.SparseArray.class.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    arrays.add(f);
+                }
+            }
+            if (arrays.isEmpty()) {
+                throw new NoSuchFieldException("no SparseArray mask fields");
+            }
+            int hooked = 0;
+            for (final Method m : grad.getDeclaredMethods()) {
+                if (!"w".equals(m.getName()) || m.getParameterTypes().length != 2) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object layout = param.thisObject;
+                            if (layout == null) return;
+                            for (java.lang.reflect.Field f : arrays) {
+                                Object raw = f.get(layout);
+                                if (!(raw instanceof android.util.SparseArray)) continue;
+                                android.util.SparseArray<?> masks = (android.util.SparseArray<?>) raw;
+                                if (masks.get(0) != null) continue;
+                                Object placeholder = ctor.newInstance(layout, 0, 0, 0, 0);
+                                ((android.util.SparseArray<Object>) masks).put(0, placeholder);
+                                if (!sVocalGuardLogged) {
+                                    sVocalGuardLogged = true;
+                                    AmLog.i(TAG, "vocal gradient guard: placeholder key=0 field="
+                                            + f.getName() + " size=" + masks.size());
+                                }
+                            }
+                        } catch (Throwable t) {
+                            AmLog.e(TAG, "vocal gradient guard repair FAILED", t);
+                        }
+                    }
+                });
+                hooked++;
+            }
+            AmLog.i(TAG, "vocal gradient guard hooked=" + hooked
+                    + " maskFields=" + arrays.size());
+        } catch (Throwable t) {
+            AmLog.e(TAG, "vocal gradient guard install FAILED", t);
+        }
+    }
+
     private static void installCrashRecorder() {
         if (sCrashRecorderOn) return;
         sCrashRecorderOn = true;
@@ -292,6 +376,7 @@ public class LandscapeCore {
                     android.view.View.class, new XC_MethodHook() {
                         protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
                             Object child = p.args == null || p.args.length == 0 ? null : p.args[0];
+                            if (deferRemoval(p, p.thisObject, child, "removeView")) return;
                             logRemoval(p.thisObject, child, "removeView");
                         }
                     });
@@ -306,15 +391,55 @@ public class LandscapeCore {
                                 }
                             } catch (Throwable ignore) {
                             }
+                            if (deferRemoval(p, p.thisObject, child, "removeViewAt(" + idx + ")")) return;
                             logRemoval(p.thisObject, child, "removeViewAt(" + idx + ")");
                         }
                     });
             XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeAllViews",
                     new XC_MethodHook() {
                         protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            if (deferRemoval(p, p.thisObject, null, "removeAllViews")) return;
                             logRemoval(p.thisObject, null, "removeAllViews");
                         }
                     });
+            // 2.0.6：其它删除入口也一并拦。只要父容器正在 dispatchDetachedFromWindow 遍历中，
+            // removeView/removeViewAt/removeAllViews/removeViews 也会把 mChildren 前移、留下 null 洞，
+            // 循环拿旧 count 继续读就会在 child.dispatchDetachedFromWindow() 空指针。
+            try {
+                XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeViewInLayout",
+                        android.view.View.class, new XC_MethodHook() {
+                            protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                                Object child = p.args == null || p.args.length == 0 ? null : p.args[0];
+                                deferRemoval(p, p.thisObject, child, "removeViewInLayout");
+                            }
+                        });
+            } catch (Throwable ignore) {}
+            try {
+                XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeViews",
+                        Integer.TYPE, Integer.TYPE, new XC_MethodHook() {
+                            protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                                deferRemoval(p, p.thisObject, null, "removeViews");
+                            }
+                        });
+            } catch (Throwable ignore) {}
+            try {
+                XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeAllViewsInLayout",
+                        new XC_MethodHook() {
+                            protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                                deferRemoval(p, p.thisObject, null, "removeAllViewsInLayout");
+                            }
+                        });
+            } catch (Throwable ignore) {}
+            try {
+                for (Method m : android.view.ViewGroup.class.getDeclaredMethods()) {
+                    if (!"removeViewInternal".equals(m.getName()) || m.getParameterTypes().length != 2) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                            deferRemoval(p, p.thisObject, null, "removeViewInternal");
+                        }
+                    });
+                }
+            } catch (Throwable ignore) {}
             AmLog.i(TAG, "watcher: ViewGroup removal hooks installed");
             // 1.6.36：不再指望“拦住谁”。框架的遍历是
             //   final View[] children = mChildren; count = mChildrenCount;
@@ -427,6 +552,37 @@ public class LandscapeCore {
             } catch (Throwable t2) {
                 AmLog.i(TAG, "detach: mChildrenCount unwritable " + t2);
             }
+        }
+    }
+
+    /**
+     * 2.0.6：只要 parent 自己正在 dispatchDetachedFromWindow 的遍历里，就跳过这次删除。
+     * 原因：父容器进入遍历后 count 已缓存，子视图的 onDetachedFromWindow 里同步删兄弟/删自己
+     * （Compose dispose、FragmentTransition、悬浮玻璃会话 close 都会做）会把 mChildren 前移，
+     * 数组尾部留下 null，循环下一次就 NPE。
+     * 跳过删除不动树结构：被删的子 View 随后仍会被父容器自己的 detach 循环正常 detach 一次，
+     * 不再出现 2.0.3 里“手动快照重派导致双重 detach”的问题。仅对 detach 遍历中的父容器生效，
+     * 其它时机的 removeView 原样执行。
+     */
+    private static boolean deferRemoval(XC_MethodHook.MethodHookParam p, Object parent,
+            Object child, String how) {
+        try {
+            if (sDetachDepth <= 0 || !(parent instanceof android.view.ViewGroup)) return false;
+            boolean active = false;
+            for (int i = sDetachGroups.size() - 1; i >= 0; i--) {
+                if (sDetachGroups.get(i) == parent) { active = true; break; }
+            }
+            if (!active) return false;
+            String pc = parent.getClass().getName();
+            String cc = child == null ? "-" : child.getClass().getName()
+                    + (child instanceof View ? "#" + Integer.toHexString(System.identityHashCode(child)) : "");
+            AmLog.i(TAG, "watcher: DEFER " + how + " parent=" + pc + " child=" + cc
+                    + " detachDepth=" + sDetachDepth);
+            p.setResult(null);
+            return true;
+        } catch (Throwable t) {
+            AmLog.i(TAG, "watcher: deferRemoval failed " + t);
+            return false;
         }
     }
 
@@ -656,6 +812,7 @@ public class LandscapeCore {
                 AmLog.e(TAG, "register activity lifecycle callbacks FAILED", t);
             }
             installCrashRecorder();
+            installVocalGradientGuard(classLoader);
             installDetachWatcher();
             installRvDetachShield();
             startWatcher();
@@ -1354,10 +1511,12 @@ public class LandscapeCore {
                 View c = all.get(j);
                 if (skip.contains(c)) continue;
                 int cw = c.getWidth(), ch = c.getHeight();
+                if (inQueueOverlay(c)) continue;
                 if (cw >= dp(50) && cw <= dp(125) && ch >= dp(26) && ch <= dp(82)) {
                     int[] cl = new int[2];
                     c.getLocationInWindow(cl);
-                    if (cl[0] > a.getWindow().getDecorView().getWidth() * 0.36f) return c;
+                    int dw = a.getWindow().getDecorView().getWidth();
+                    if (cl[0] > dw * 0.36f && cl[0] + cw <= dw + 2) return c;
                 }
             }
         }
@@ -1888,20 +2047,26 @@ public class LandscapeCore {
             // 里面 include 了 player_controls。取它的顶边就是「右下那排按钮」的上界，
             // 比遍历右下角所有可点控件稳定得多（旧写法量到 728/848/1065 三种值轮着来）。
             // 横屏下 controls 是 0 尺寸（那是竖屏的底部块），有尺寸的是 player_controls。
-            View blk = id(a, "controls");
-            if (blk == null || blk.getHeight() == 0) blk = id(a, "player_controls");
-            if (blk != null && blk.isShown() && blk.getHeight() > 0) {
+            View c1 = id(a, "controls");
+            View c2 = id(a, "player_controls");
+            String picked = null;
+            if (c1 != null && c1.isShown() && c1.getHeight() > 0) {
                 int[] l = new int[2];
-                blk.getLocationInWindow(l);
-                if (l[1] > decH * 0.40f) top = l[1];
+                c1.getLocationInWindow(l);
+                if (l[1] > decH * 0.40f) { top = l[1]; picked = "controls"; }
             }
+            if (top <= 0 && c2 != null && c2.isShown() && c2.getHeight() > 0) {
+                int[] l = new int[2];
+                c2.getLocationInWindow(l);
+                if (l[1] > decH * 0.40f) { top = l[1]; picked = "player_controls"; }
+            }
+            if (top > 0) AmLog.i(TAG, "lyric bottom top(id)=" + top + " via " + picked);
         } catch (Throwable t) {
             AmLog.i(TAG, "lyricBottomTop(id) failed: " + t);
         }
         if (top > 0) {
             sLyricBottomY = top;
             sLyricBottomAtMs = now;
-            AmLog.i(TAG, "lyric bottom top(id)=" + top);
             return top;
         }
         try {
@@ -1916,10 +2081,12 @@ public class LandscapeCore {
                     if (v == null || !v.isShown() || !v.isClickable() || v.getWidth() < dp(20)) continue;
                     // 1.6.1：歌词行本身可点（点歌词跳转），以前被当成右下按钮，量到 728 把下沿压进歌词中间。
                     if (lyricRoot != null && isDescendant(v, lyricRoot)) continue;
+                    // 预热队列/队列面板在屏幕外或悬浮层里，isShown 仍为 true；误扫会让歌词视口随机上移。
+                    if (inQueueOverlay(v)) continue;
                     int[] l = new int[2];
                     v.getLocationInWindow(l);
                     int cx = l[0] + v.getWidth() / 2;
-                    if (cx < decW * 0.55f) continue;
+                    if (l[0] < 0 || cx < decW * 0.55f || cx > decW) continue;
                     if (l[1] < decH * 0.55f) continue;
                     if (l[1] < limit) limit = l[1];
                 }
@@ -2233,11 +2400,42 @@ public class LandscapeCore {
 
     private static void collectByIdName(View v, String name, java.util.List<View> out) {
         if (v == null) return;
+        Object tag = v.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("amland_prewarm")) return;
         if (name.equals(nameOf(v))) out.add(v);
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) collectByIdName(g.getChildAt(i), name, out);
         }
+    }
+
+    /** 预热队列根被平移到屏幕外，但 isShown()/坐标判断仍可能命中；播放页量测统一跳过。 */
+    private static boolean inPrewarmSubtree(View v) {
+        if (v == null) return false;
+        View pre = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
+        for (View p = v; p != null; ) {
+            Object tag = p.getTag();
+            if (p == pre || (tag instanceof String && ((String) tag).startsWith("amland_prewarm"))) {
+                return true;
+            }
+            android.view.ViewParent par = p.getParent();
+            p = par instanceof View ? (View) par : null;
+        }
+        return false;
+    }
+
+    /** 队列面板 / 悬浮层 / 预热子树里的控件不能参与播放页右下控件、翻译键的探测。 */
+    private static boolean inQueueOverlay(View v) {
+        if (inPrewarmSubtree(v)) return true;
+        View panel = sIpqPanelRef == null ? null : sIpqPanelRef.get();
+        View col = sIpqCol == null ? null : sIpqCol.get();
+        View ov = sIpqOv == null ? null : sIpqOv.get();
+        for (View p = v; p != null; ) {
+            if (p == panel || p == col || p == ov) return true;
+            android.view.ViewParent par = p.getParent();
+            p = par instanceof View ? (View) par : null;
+        }
+        return false;
     }
 
     /** 原生队列打开时 AM++ 偶发把左栏 #player_container 设成 GONE，左半边整块空白。
@@ -5095,7 +5293,7 @@ public class LandscapeCore {
      *  就立刻抓走它搬到右列。不依赖我们自己的透明代理有没有吃到那一下。 */
     private static void autoCaptureQueue(Activity a) {
         try {
-            if (a == null || !sIpqOn || sIpqPrewarmUsed) return;
+            if (a == null || !sIpqOn || sIpqPrewarmUsed || sIpqPrewarmWait) return;
             View dec = a.getWindow().getDecorView();
             if (dec == null) return;
             View rv = findByIdName(dec, "queue_main_content");
