@@ -545,6 +545,12 @@ public class LandscapeCore {
                             return;
                         }
                         Activity unused = LandscapeCore.sActivity = activity;
+                        try {
+                            // 2.0.2：预热 fragment 留在 childFM saved state 里，恢复时容器 id 已重新生成，
+                            // 同样会 "No view found for id"。这里尽早把保存态过滤挂到 FM 类上（只需一次），
+                            // 后续任何保存/重建（包括恢复出来的 FM）都会剔除 tag=amland_prewarm。
+                            LandscapeCore.ensureFmSaveFilter(LandscapeCore.findActivityFragmentManager(activity));
+                        } catch (Throwable ignore) {}
                         boolean wasFg = LandscapeCore.sInFg;
                         LandscapeCore.sInFg = true;
                         LandscapeCore.sPaused = false;
@@ -3833,6 +3839,33 @@ public class LandscapeCore {
      * 「prewarm: fragment still attached retry=2/1/0」一直在刷、预热 fragment 一直删不掉的原因。
      * 现在只按形状找：0 参、返回 void（这个类里只有 commitNow 两个重载长这样）。
      */
+    /** 2.0.2：同步提交预热事务。返回 1=成功，-1=调用了但抛异常（调用方必须放弃本次预热，不能再退回异步），0=找不到同步方法。 */
+    private static int commitPrewarmSync(Object tx, View root) {
+        if (tx == null) return 0;
+        boolean sawMethod = false;
+        for (Method m : allMethods(tx.getClass())) {
+            if (m.getReturnType() != Void.TYPE) continue;
+            if (m.getParameterTypes().length != 0) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            sawMethod = true;
+            try {
+                m.setAccessible(true);
+                m.invoke(tx);
+                AmLog.i(TAG, "prewarm sync commit via " + m.getName() + "()");
+                return 1;
+            } catch (Throwable t) {
+                Throwable c = t instanceof java.lang.reflect.InvocationTargetException
+                        ? ((java.lang.reflect.InvocationTargetException) t).getTargetException() : t;
+                AmLog.e(TAG, "prewarm sync commit " + m.getName() + " threw "
+                        + c.getClass().getSimpleName() + ": " + c.getMessage()
+                        + " rootAttached=" + (root != null && root.isAttachedToWindow()), c);
+                return -1;
+            }
+        }
+        return sawMethod ? -1 : 0;
+    }
+
     private static boolean commitTxNow(Object tx) {
         if (tx == null) return false;
         for (Method m : allMethods(tx.getClass())) {
@@ -4461,7 +4494,16 @@ public class LandscapeCore {
             // 四参形态是 doAddOp(containerId, fragment, tag, opcode)，opcode=1 才是 OP_ADD。
             // 1.6.4~1.6.6 这里误传 0（OP_NULL），事务照建、视图永远不出来。
             else add.invoke(tx, root.getId(), frag, "amland_prewarm", 1);
-            boolean committed = commitTx(tx);
+            // 2.0.2：预热 add 必须同步执行。异步 commit 只是排进主线程消息队列，返回键在这条消息
+            // 之前销毁了 PlayerMainFragment 的视图，事务执行时 host.findViewById(容器id) 返回 null，
+            // FragmentManager 抛 IllegalStateException "No view found for id … (tag=amland_prewarm)"
+            // 直接闪退（Issue #1 的返回键闪退最像这条）。commitNow 当场执行，异常也只 abort 本次预热。
+            int sync = commitPrewarmSync(tx, root);
+            if (sync == -1) {
+                AmLog.i(TAG, "prewarm: sync commit FAILED -> abort prewarm");
+                dropPrewarmFragment(); sPrewarmFailed = true; return;
+            }
+            boolean committed = sync == 1 || commitTx(tx);
             if (!committed) {
                 AmLog.i(TAG, "prewarm: commit not found on " + tx.getClass().getName());
                 dropPrewarmFragment(); sPrewarmFailed = true; return;
@@ -4479,7 +4521,12 @@ public class LandscapeCore {
                             + (pv2 instanceof ViewGroup ? ((ViewGroup) pv2).getChildCount() : -1))
                             + " txOps=" + txOps(txForLog)
                             + " fmList=" + fragNames(findFragmentList(fmForLog)));
-                    if (pv2 == null) commitTx(txForLog);
+                    // 2.0.2：以前这里 pv2==null 就再 commit 一次同一个 tx，容器已销毁时照样会崩；
+                    // 现在只记日志并让预热判失败，不再补提交（同步提交后正常情况 view 早已就绪）。
+                    if (pv2 == null) {
+                        AmLog.i(TAG, "prewarm post: view null after 600ms -> abort (no re-commit)");
+                        sPrewarmFailed = true;
+                    }
                 }
             }, 600);
             AmLog.i(TAG, "prewarm: fragment added parent="
@@ -10255,31 +10302,60 @@ public class LandscapeCore {
 
     /* JADX INFO: Access modifiers changed from: private */
     /** 7.1.0：状态字段改名后 onCreate 时可能读到 0/-1。只跳过明确收起/隐藏，未知就补挂一次。 */
+    /** 7.1.0 上 getState 不可用，readState 只能拿缓存 sSheetState，它会滞后（22:48 日志：播放页里
+     *  点三点菜单，onViewCreated 时读到的还是 4）。所以除状态外再用播放页 sheet 的几何位置兜底：
+     *  BottomSheet 展开时贴窗口顶部（top≈0），收成迷你条/隐藏时整体下移。 */
+    private static boolean playerPageExpandedGeometrically() {
+        try {
+            View sheet = sSheetViewRef == null ? null : sSheetViewRef.get();
+            if (sheet == null || !sheet.isAttachedToWindow()) return false;
+            int h = sheet.getHeight();
+            if (h <= 0) return false;
+            return sheet.getTop() <= Math.max(1, h / 4);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean rowInjectAllowed(Object frag, View root) {
+        int st = readState(findBehavior(activityOf(frag)));
+        if (st < 0 && sSheetKnown) st = sSheetState;
+        if (st != SHEET_COLLAPSED && st != SHEET_HIDDEN) return true;
+        return playerPageExpandedGeometrically();
+    }
+
     static void onSheetViewReady(final Object frag, final View root, final ClassLoader cl) {
         try {
             adoptActivityFrom(root);
             int st = readState(findBehavior(activityOf(frag)));
             if (st < 0 && sSheetKnown) st = sSheetState;
             AmLog.i(TAG, "sheet shown state=" + st + " mode=" + mode());
-            if (st != SHEET_COLLAPSED && st != SHEET_HIDDEN) {
+            if (rowInjectAllowed(frag, root)) {
                 attachRow(frag, root, cl);
                 return;
             }
-            if (st == SHEET_COLLAPSED) {
-                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                    public void run() {
-                        try {
-                            int st2 = readState(findBehavior(activityOf(frag)));
-                            if (st2 < 0 && sSheetKnown) st2 = sSheetState;
-                            if (st2 != SHEET_COLLAPSED && st2 != SHEET_HIDDEN) {
-                                AmLog.i(TAG, "sheet retry attach state=" + st2);
-                                attachRow(frag, root, cl);
-                            }
-                        } catch (Throwable ignored) {
+            // 2.0.2：菜单弹出瞬间播放页状态可能还没更新（读到的还是 4/5），旧逻辑 200ms 复查一次失败
+            // 就放弃，注入行永远不出现（Issue 反馈“首次打开缺失，重进菜单才有”，22:48 日志复现）。
+            // 改为菜单存活期间持续复查（≤3s），读到展开态或几何上播放页已展开就补挂；
+            // 菜单关闭（root 脱窗）或已挂过就停。
+            final int[] tries = new int[1];
+            final Handler h = new Handler(Looper.getMainLooper());
+            h.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        if (root == null || !root.isAttachedToWindow()) return;
+                        if (sSheetFrag == frag && sRowItem != null) return;
+                        if (rowInjectAllowed(frag, root)) {
+                            AmLog.i(TAG, "sheet retry attach state=" + readState(findBehavior(activityOf(frag)))
+                                    + " geo=" + playerPageExpandedGeometrically() + " try=" + tries[0]);
+                            attachRow(frag, root, cl);
+                            return;
                         }
+                        if (++tries[0] < 15) h.postDelayed(this, 200L);
+                    } catch (Throwable ignored) {
                     }
-                }, 200L);
-            }
+                }
+            }, 200L);
         } catch (Throwable t) {
             AmLog.e(TAG, "onSheetViewReady FAILED", t);
         }
@@ -10378,7 +10454,7 @@ public class LandscapeCore {
             ensureDataSourceHooks(callMethod);
             AmLog.i(TAG, "row item prepared: " + callMethod.getClass().getName());
             hookClick(view, obj);
-            hookRowAttach(view, obj);
+            hookRowAttach(view, obj, 0);
             // 插入后强制列表重新量一次，避免行高按旧数据算（冷启动时最后一行被裁切就是这个原因）
             final View sheetView = view;
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -10468,13 +10544,27 @@ public class LandscapeCore {
 
     /** 用 RecyclerView 的子视图 attach 回调：任何行（含被回收后重新绑定的）一进窗口就认一次、
      *  重挂我们的点击，不轮询、不在滚动时扫整棵树。 */
-    private static void hookRowAttach(final View view, final Object obj) {
+    private static void hookRowAttach(final View view, final Object obj, final int attempt) {
         try {
             ViewGroup list = view instanceof ViewGroup ? findList((ViewGroup) view) : null;
-            if (list == null) return;
+            if (list == null) {
+                // 2.0.2：onViewCreated 那一刻 ActionSheet 的 RecyclerView 还没挂进根视图
+                // （日志里 click attached 要晚 ~75ms 才出现），旧写法在这里静默 return，
+                // attach 监听其实从来没装上（两版日志都没有 "menu list attach-hook installed"）。
+                // 没找到就重试几次，最多 ~1.4s。
+                // onViewCreated 时 Fragment 根视图通常还没 attach 到窗口，不能拿 isAttachedToWindow 当条件
+                // （22:56 日志装了 2.0.2 仍无 installed 就是因为这个）；仅按次数重试，列表关掉后自然找不到。
+                if (attempt < 12 && view != null) {
+                    new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                        public void run() {
+                            hookRowAttach(view, obj, attempt + 1);
+                        }
+                    }, 120L);
+                }
+                return;
+            }
             synchronized (sClickLists) {
                 if (sClickLists.containsKey(list)) return;
-                sClickLists.put(list, Boolean.TRUE);
             }
             Class<?> iface = null;
             try {
@@ -10508,6 +10598,9 @@ public class LandscapeCore {
                             }
                         });
                 list.getClass().getMethod("addOnChildAttachStateChangeListener", iface).invoke(list, proxy);
+                synchronized (sClickLists) {
+                    sClickLists.put(list, Boolean.TRUE);
+                }
                 AmLog.i(TAG, "menu list attach-hook installed");
                 return;
             }

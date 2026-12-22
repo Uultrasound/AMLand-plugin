@@ -1,3 +1,14 @@
+## 2.0.2
+
+修 2.0.1 发布后 Issue #1 复测反馈的两处问题。
+
+- **播放页三点菜单「首次打开注入行缺失，重进才有」**（22:48 日志复现：`sheet shown state=4` 后没有 `dataSource`/`row item prepared`）：7.1.0 上 `getState` 不可用，`readState` 只能读缓存的 `sSheetState`，菜单弹出那一瞬它可能还停在 4（收起）。旧逻辑读到 4/5 就跳过注入，200ms 后再读还是 4 就直接放弃。现在：① 状态之外用播放页 sheet 的几何位置兜底（展开时 `top≈0`，收成迷你条时下移，`top > h/4` 才算收起）；② 菜单存活期间每 200ms 复查一次（最多 15 次 ≈3s），读到展开态或几何上已展开就补挂，菜单关了或已挂过就停。命中会打 `sheet retry attach state=… geo=… try=…`。
+
+- **注入行点击的 attach 监听其实从未装上**（两版日志里都没有 `menu list attach-hook installed`）：`hookRowAttach` 在 `attachRow` 里同步调 `findList(root)`，但 `onViewCreated` 那一刻 RecyclerView 还没挂进根视图（`click attached` 要晚约 75ms 才来），`findList` 返回 null 就静默 return 了，Issue #3 的防线等于空着，全靠老的 60ms×20 轮询兜底。现在找不到列表会重试（120ms×最多 12 次，菜单存活时），装成功后再记入已装集合；装上会打 `menu list attach-hook installed`。
+
+- **返回键闪退（`No view found for id … tag=amland_prewarm`，无崩溃栈）**：预热 `add` 事务原来走异步 `commit(false)`，只是排进下一条主线程消息；返回键在这条消息前销毁了 `PlayerMainFragment` 视图，事务执行时 `findViewById(容器 id)` 返回 null 直接抛异常。现在预热改为同步 `commitNow`（异常被捕获只放弃本次预热，不再退回异步），去掉 600ms 后对同一个 tx 的补提交；`handleActivityResumed` 时就把 FM 保存态过滤装上（不等首次预热），恢复路径同样剔除预热 fragment。
+
+
 ## 2.0.1
 
 性能修复，针对酷安反馈 / GitHub Issue #1「主页滑动卡顿」里已核实的部分；逻辑路径不变，只减掉无谓的主线程扫描。
