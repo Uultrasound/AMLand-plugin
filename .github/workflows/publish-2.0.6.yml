@@ -1,0 +1,76 @@
+# v2
+name: publish-2.0.6
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-2.0.6.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-release') }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply AMLand 2.0.6 source
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/9QwPVg8qCn" -o /tmp/amland-2.0.6-source.zip
+          echo "dcbd00085ec4958c734d6acb75779764569b9e424a1f83396ebdc9ad33a1b3b4  /tmp/amland-2.0.6-source.zip" | sha256sum -c -
+          rm -rf /tmp/amland-2.0.6-source
+          mkdir -p /tmp/amland-2.0.6-source
+          unzip -q /tmp/amland-2.0.6-source.zip -d /tmp/amland-2.0.6-source
+          cp -a /tmp/amland-2.0.6-source/. .
+
+      - name: Commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md README.md src docs
+          git commit -m "release: AMLand 2.0.6 source [skip-release]" || true
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Download prebuilt plugin
+        run: |
+          mkdir -p dist
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/XQ6IJN8XzN" -o dist/amland-2.0.6.zip
+          echo "9c9b879992d9d55b22ea9f50cb86d85f1f4fcdb17e7dc4824387b097790b4012  dist/amland-2.0.6.zip" | sha256sum -c -
+          test -s dist/amland-2.0.6.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.6
+          name: AMLand 2.0.6
+          target_commitish: main
+          draft: false
+          prerelease: false
+          body: |
+            AMLand 2.0.6 —— 汇总 2.0.4～2.0.6 的修复。
+
+            ## 2.0.6
+
+            - **退出播放页回竖屏 / 转屏重建闪退**：修复 `MainActivity.onDestroy` 时 `ViewGroup.dispatchDetachedFromWindow` 的 NPE。`ViewGroup.removeView*` 在父容器正进行 detach 遍历时改为跳过删除，避免遍历中移动 `mChildren` 留下 null 空洞。
+
+            ## 2.0.5
+
+            - **人声分离相关原生 NPE 兜底**：Apple Music 7.1.0 的 `FullWidthAlphaGradientFlexboxLayout` 渐变 mask 未生成时，`VocalAttenuationControl` 回调会空指针；2.0.5 在 `w()` 后补高度 0 的占位 mask，不拦截点击、不吞异常。
+
+            ## 2.0.4
+
+            - **点队列先闪原生 UI + 卡顿**：等待预热期间不再抓原生隐藏队列，预热根不再参与控件探测，预热延迟从 2.8s 降到 0.9s。
+            - **横屏歌词视口偶发上移**：`lyricBottomTop` 优先取可见的 `controls` / `player_controls`，全树扫描排除 `amland_prewarm`、队列面板和悬浮层，并校验屏幕边界。
+
+            ## 安装
+
+            下载 `amland-2.0.6.zip`，不要解压；AM++ →「插件」→ 右上角 `+` → 导入该 zip → 启用 → 重启 Apple Music。
+          files: dist/amland-2.0.6.zip
