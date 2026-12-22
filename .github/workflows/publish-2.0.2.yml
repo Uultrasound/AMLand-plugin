@@ -1,0 +1,71 @@
+name: publish-2.0.2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-2.0.2.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-release') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply AMLand 2.0.2 source
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/OSd9ViYMjF" -o /tmp/amland-2.0.2-source.zip
+          echo "bc5585b6dbb62032a6d2adafe618bf90db9d3eb9d67861df600f92f3d2484ce4  /tmp/amland-2.0.2-source.zip" | sha256sum -c -
+          rm -rf /tmp/amland-2.0.2-source
+          mkdir -p /tmp/amland-2.0.2-source
+          unzip -q /tmp/amland-2.0.2-source.zip -d /tmp/amland-2.0.2-source
+          cp -a /tmp/amland-2.0.2-source/. .
+
+      - name: Commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md README.md src docs
+          git commit -m "release: AMLand 2.0.2 source [skip-release]" || true
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Download prebuilt plugin
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/3c8ai7aqnS" -o dist/amland-2.0.2.zip
+          echo "23c7622ae776a272039557162314d3bd350688da319c9181031d4a3d29447fb9  dist/amland-2.0.2.zip" | sha256sum -c -
+          test -s dist/amland-2.0.2.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.2
+          name: AMLand 2.0.2
+          target_commitish: main
+          draft: false
+          prerelease: false
+          body: |
+            AMLand 2.0.2 —— 修 2.0.1 复测反馈与 22:48/22:57 日志里重现的几处问题，重点是播放页三点菜单注入行、以及相关闪退的疑似触发路径。
+
+            ## 修掉的问题
+
+            - **播放页三点菜单「首次打开注入行缺失，重进才有」**（22:48 日志与 Issue 复测日志里都出现了 `sheet shown state=4`）：7.1.0 上 `getState` 不可用，`readState` 只能读缓存的 `sSheetState`，菜单弹出那一瞬它可能还停在 4（收起）。旧逻辑读到 4/5 就跳过注入，200ms 后再读还是 4 就直接放弃。现在：① 状态之外用播放页 sheet 的几何位置兜底（展开时 `top≈0`，收成迷你条时下移，`top > h/4` 才算收起）；② 菜单存活期间每 200ms 复查一次（最多 15 次 ≈3s），读到展开态或几何上已展开就补挂，菜单关了或已挂过就停。命中会打 `sheet retry attach state=… geo=… try=…`。
+            - **注入行点击的 attach 监听其实从未装上**：`hookRowAttach` 在 `onViewCreated` 时 `findList(root)` 返回 null 就静默返回，导致 2.0.1 加的 attach 点击监听一直没装上。现在会重试（120ms×最多 12 次，仅按次数，不依赖 `isAttachedToWindow`），装成功后记录到已装集合并打 `menu list attach-hook installed`。
+            - **返回键闪退（`No view found for id … tag=amland_prewarm`，仍无崩溃栈）**：预热 `add` 事务原来走异步 `commit(false)`，只是排进下一条主线程消息；返回键在这条消息之前销毁了 `PlayerMainFragment` 视图，事务执行时 `findViewById(容器 id)` 返回 null 直接抛异常。现在预热 add 改为同步 `commitNow`（异常被捕获，只放弃本次预热，不再退回异步），删掉 600ms 后对同一个 tx 的补提交；`handleActivityResumed` 时就把 FM 保存态过滤装上（不等首次预热），Activity 重建恢复路径同样会剔除预热 fragment。该条没有崩溃栈，属按现有证据补的防线；如仍复现，请把 `Download/amland/crash-*.log` 发到 Issue。
+
+            ## 已知遗留
+
+            - Issue 反馈的音量条与随机/循环按钮重叠（OnePlus 13）在 2.0.1 的 `guardVolumeClearance` 后仍有截图反馈，本次未改动，待拿到带 `guard volume:` 行的日志再定位。
+            - 打开队列面板的首帧仍可能抛一次 `Scrapped or attached views may not be recycled`，由 260ms 重试补挂，界面上看不到。
+            - 无歌词的歌曲展开队列时左栏不会位移。
+
+            ## 安装
+
+            下载 `amland-2.0.2.zip`，不要解压；AM++ →「插件」→ 右上角 `+` → 导入该 zip → 启用 → 重启 Apple Music。
+          files: dist/amland-2.0.2.zip
