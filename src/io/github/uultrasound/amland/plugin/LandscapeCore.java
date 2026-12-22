@@ -30,7 +30,6 @@ public class LandscapeCore {
     private static final String PLAYER_VIEW = "com.apple.android.music.player.LyricsBackgroundLayerView";
     private static final int PORTRAIT = 7;
     private static final String PREFS = "amland_prefs";
-    private static final String ROW_TAG = "amland_landscape_row";
     private static final String ROW_TITLE = "横屏模式";
     private static final String SHEET_CLASS = "com.apple.android.music.common.actionsheet.ActionSheetDialogFragment";
     private static final int SHEET_COLLAPSED = 4;
@@ -45,13 +44,8 @@ public class LandscapeCore {
         return st == SHEET_EXPANDED || st == SHEET_HALF_EXPANDED;
     }
     private static final String TAG = "AMLand";
-    private static final boolean QUEUE_DOCK_ENABLED = false;
-    /** iPad 方案：把播放页宿主放宽到整屏（和 dock 互斥，先只留一个开着）。 */
-    private static final boolean QUEUE_WIDEN_ENABLED = false;
     /** 横屏落地后先让 AM 自己画完首帧，再开始建队列预热，避免 280ms 的 doFrame 抢在转场里。 */
     private static final long PREWARM_AFTER_LANDSCAPE_MS = 900L;
-    /** 1.2.11：旧窗口快照在 AM 的 relaunch/方向时序下会变成横条或抓到旧主页，先关闭。 */
-    private static final boolean ROTATION_SNAPSHOT_ENABLED = false;
     /** 1.3.1：回竖屏没有 ActionSheet 要关，黑幕合成等待比进横屏短；仅这一处提速。 */
     private static final long PORTRAIT_CURTAIN_COMPOSITE_MS = 120L;
     private static final String TARGET_PKG = "com.apple.android.music";
@@ -78,12 +72,8 @@ public class LandscapeCore {
     /** 1.6.34：此刻正在遍历子视图的容器（用于判定“同步删除会踩空”）。 */
     private static final java.util.ArrayList<android.view.ViewGroup> sDetachGroups =
             new java.util.ArrayList<>();
-    /** 1.6.36：detach 冻结期间保存的 {ViewGroup, View[], 原计数}。 */
-    private static final java.util.ArrayList<Object[]> sDetachSnaps = new java.util.ArrayList<>();
     /** 2.0.1：每次 dispatchDetachedFromWindow 进来时是否过了冻结门，after 里按同一份结果配对。 */
     private static final java.util.ArrayList<Boolean> sDetachFrozen = new java.util.ArrayList<>();
-    /** 1.6.36：打印冻结日志（排查期true，稳定后可关）。 */
-    private static boolean sLogDetach = false;
     private static Object sBeh;
     private static Handler sHandler;
     private static long sLandscapeAtMs;
@@ -97,6 +87,8 @@ public class LandscapeCore {
     private static Object sSource;
     private static int sTickRuns;
     private static int sLastLoggedState = -99;
+    /** 2.0.9：当前活跃 Fragment 树上是否存在已挂窗的 PlayerMainFragment。 */
+    private static boolean sLastPlayerPageActive = true;
     private static boolean sWant = false;
     private static boolean sAppliedLandscape = false;
     // 1.2.9：旋转前抓一张旧窗口快照，新 Activity 首帧先盖上去，避免 AM 灰底/背景空窗露出来。
@@ -166,7 +158,6 @@ public class LandscapeCore {
     // 调试用：adb broadcast 触发一次视图树 dump
     private static boolean sDebugRegistered = false;
     private static int sDumpCount = 0;
-    private static long sQueueDumpAtMs = 0L;
     // 调试开关：关掉后完全不动队列面板（用来看 AM 横屏原生态）
     private static boolean sDockEnabled = true;
     private static boolean sQMaskKilled = false;
@@ -232,6 +223,35 @@ public class LandscapeCore {
             }
             int hooked = 0;
             for (final Method m : grad.getDeclaredMethods()) {
+                // 2.0.9：7.1.0 的 v() 会直接 Q.clear()/R.clear()。如果人声/歌词动画期间 v() 后
+                // 还没来得及重新 w()，C2() 马上取 Q.get(0) 就 NPE。v() 后也补一个零高度占位。
+                if ("v".equals(m.getName()) && m.getParameterTypes().length == 0) {
+                    try {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    Object layout = param.thisObject;
+                                    if (layout == null) return;
+                                    for (java.lang.reflect.Field f : arrays) {
+                                        Object raw = f.get(layout);
+                                        if (!(raw instanceof android.util.SparseArray)) continue;
+                                        android.util.SparseArray<?> masks = (android.util.SparseArray<?>) raw;
+                                        if (masks.get(0) != null) continue;
+                                        Object placeholder = ctor.newInstance(layout, 0, 0, 0, 0);
+                                        ((android.util.SparseArray<Object>) masks).put(0, placeholder);
+                                    }
+                                } catch (Throwable t) {
+                                    AmLog.e(TAG, "vocal gradient guard v() repair FAILED", t);
+                                }
+                            }
+                        });
+                        hooked++;
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "vocal gradient guard hook v() FAILED", t);
+                    }
+                    continue;
+                }
                 if (!"w".equals(m.getName()) || m.getParameterTypes().length != 2) continue;
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
@@ -370,6 +390,22 @@ public class LandscapeCore {
             });
         } catch (Throwable t) {
             AmLog.e(TAG, "watcher: hook onDestroy FAILED", t);
+        }
+        // 2.0.7：Issue #1 返回键闪退（No view found for id 0x2 tag=amland_prewarm）。
+        // 返回键会触发 FragmentManager 回退事务/恢复预热 fragment；在 AM 处理返回前
+        // 先把预热 fragment 从它真正的 FM 里移除，避免容器已不在时 performViewCreated 找不到 view。
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onBackPressed", new XC_MethodHook() {
+                protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
+                    try {
+                        if (!sIpqOn) dropPrewarmFragment();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            AmLog.i(TAG, "watcher: back prewarm cleanup installed");
+        } catch (Throwable t) {
+            AmLog.e(TAG, "watcher: hook onBackPressed FAILED", t);
         }
         try {
             XposedHelpers.findAndHookMethod(android.view.ViewGroup.class, "removeView",
@@ -521,39 +557,6 @@ public class LandscapeCore {
         return d > 0 && SystemClock.uptimeMillis() - d < 3000L;
     }
 
-    /** 1.6.36：安全地写 mChildrenCount（超过数组长度时截断）。 */
-    private static void setChildCount(android.view.ViewGroup vg, int n) {
-        View[] arr = null;
-        try {
-            arr = (View[]) XposedHelpers.getObjectField(vg, "mChildren");
-        } catch (Throwable t) {
-            try {
-                if (sFldChildren == null) {
-                    sFldChildren = android.view.ViewGroup.class.getDeclaredField("mChildren");
-                    sFldChildren.setAccessible(true);
-                }
-                arr = (View[]) sFldChildren.get(vg);
-            } catch (Throwable t2) {
-                AmLog.i(TAG, "detach: mChildren unreadable " + t2);
-                return;
-            }
-        }
-        if (n < 0) n = 0;
-        if (arr != null && n > arr.length) n = arr.length;
-        try {
-            XposedHelpers.setIntField(vg, "mChildrenCount", n);
-        } catch (Throwable t) {
-            try {
-                if (sFldCount == null) {
-                    sFldCount = android.view.ViewGroup.class.getDeclaredField("mChildrenCount");
-                    sFldCount.setAccessible(true);
-                }
-                sFldCount.setInt(vg, n);
-            } catch (Throwable t2) {
-                AmLog.i(TAG, "detach: mChildrenCount unwritable " + t2);
-            }
-        }
-    }
 
     /**
      * 2.0.6：只要 parent 自己正在 dispatchDetachedFromWindow 的遍历里，就跳过这次删除。
@@ -568,6 +571,14 @@ public class LandscapeCore {
             Object child, String how) {
         try {
             if (sDetachDepth <= 0 || !(parent instanceof android.view.ViewGroup)) return false;
+            // 2.0.7：RecyclerView 自己的 onDetachedFromWindow 会调用 removeAndRecycleAllViews
+            // → removeViewAt 回收子视图。如果这里把 RecyclerView 内部的删除也 defer 掉，
+            // 子 View 会保持 isAttached:true，紧接着 RecyclerView 回收时抛
+            // "Scrapped or attached views may not be recycled"（Issue #1 20:40 确定性闪退）。
+            // RecyclerView/EpoxyRecyclerView 的 detach 清理必须原样放行。
+            String pcn = parent.getClass().getName();
+            if (pcn.startsWith("androidx.recyclerview.widget.")
+                    || pcn.contains("RecyclerView")) return false;
             boolean active = false;
             for (int i = sDetachGroups.size() - 1; i >= 0; i--) {
                 if (sDetachGroups.get(i) == parent) { active = true; break; }
@@ -1474,13 +1485,20 @@ public class LandscapeCore {
 
         /* ---- landscape lyrics viewport: align top with artwork, bottom with transport row ---- */
     private static boolean sLyricApplied = false;
-    private static long sLastLyricLog = -1;
     private static java.lang.ref.WeakReference<View> sWTr;
 
     private static View id(Activity a, String name) {
         try {
             int rid = a.getResources().getIdentifier(name, "id", a.getPackageName());
-            return rid == 0 ? null : a.findViewById(rid);
+            if (rid == 0) return null;
+            View v = a.findViewById(rid);
+            if (v == null) return null;
+            if (!inPrewarmSubtree(v)) return v;
+            // 2.0.10：Activity.findViewById 会穿进 tag=amland_prewarm 的离屏预热队列，
+            // 先撞到里面同名的 controls/player_controls/current_player_item 等视图。
+            // 一旦命中预热子树，改为在 decor 上重扫并跳过整棵预热子树。
+            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            return decor == null ? null : findByIdName(decor, name);
         } catch (Throwable t) {
             return null;
         }
@@ -1488,6 +1506,8 @@ public class LandscapeCore {
 
     private static void collectViews(View v, java.util.List<View> out) {
         if (v == null || out.size() > 4000) return;
+        Object tag = v.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("amland_prewarm")) return;
         out.add(v);
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
@@ -2050,15 +2070,20 @@ public class LandscapeCore {
             View c1 = id(a, "controls");
             View c2 = id(a, "player_controls");
             String picked = null;
-            if (c1 != null && c1.isShown() && c1.getHeight() > 0) {
-                int[] l = new int[2];
-                c1.getLocationInWindow(l);
-                if (l[1] > decH * 0.40f) { top = l[1]; picked = "controls"; }
-            }
-            if (top <= 0 && c2 != null && c2.isShown() && c2.getHeight() > 0) {
+            // 2.0.10：优先真实播放页的 player_controls；controls 只是队列布局里的同名包裹层，
+            // 不能让它/预热副本决定歌词下沿。所有候选都排除预热与队列悬浮层。
+            if (c2 != null && !inQueueOverlay(c2) && c2.isShown() && c2.getHeight() > 0) {
                 int[] l = new int[2];
                 c2.getLocationInWindow(l);
-                if (l[1] > decH * 0.40f) { top = l[1]; picked = "player_controls"; }
+                if (l[1] > decH * 0.40f && l[1] < decH) {
+                    top = l[1]; picked = "player_controls";
+                }
+            }
+            if (top <= 0 && c1 != null && !inQueueOverlay(c1) && c1.isShown()
+                    && c1.getWidth() > 0 && c1.getHeight() > 0) {
+                int[] l = new int[2];
+                c1.getLocationInWindow(l);
+                if (l[1] > decH * 0.40f && l[1] < decH) { top = l[1]; picked = "controls"; }
             }
             if (top > 0) AmLog.i(TAG, "lyric bottom top(id)=" + top + " via " + picked);
         } catch (Throwable t) {
@@ -2142,9 +2167,113 @@ public class LandscapeCore {
     private static final float LAND_VOLUME_DY_DP = 30f;
     private static final float LAND_PLAY_ROW_DY_DP = 8f;
 
+    /** 2.0.14：读 AM++ 当次排好的横屏几何（FragmentTabletDualPaneSession.songColumn →
+     *  TabletSongColumnLayout.getCurrentGeometry() → SongColumn）。
+     *  返回 [progressHeight, mediaTop, volumeTop, controlsBottom, progressTop,
+     *        mediaButtonSize, volumeHeight, topInset]；拿不到返回 null。 */
+    private static int[] amppSongGeometry() {
+        try {
+            Class<?> c = Class.forName(
+                    "dev.amenhancer.module.hook.FragmentTabletDualPaneCoordinator");
+            Object inst = c.getField("INSTANCE").get(null);
+            java.lang.reflect.Field sf = c.getDeclaredField("sessions");
+            sf.setAccessible(true);
+            Object map = sf.get(inst);
+            if (!(map instanceof java.util.Map)) return null;
+            for (Object session : ((java.util.Map<?, ?>) map).values()) {
+                if (session == null || !sessionAttached(session)) continue;
+                try {
+                    java.lang.reflect.Field scf = session.getClass().getDeclaredField("songColumn");
+                    scf.setAccessible(true);
+                    Object layout = scf.get(session);
+                    if (layout == null) continue;
+                    Class<?> lc = layout.getClass();
+                    Object g = lc.getMethod("getCurrentGeometry").invoke(layout);
+                    if (g == null) continue;
+                    Class<?> gc = g.getClass();
+                    int[] r = new int[8];
+                    r[0] = ((Integer) gc.getMethod("getProgressHeight").invoke(g)).intValue();
+                    r[1] = ((Integer) gc.getMethod("getMediaTop").invoke(g)).intValue();
+                    r[2] = ((Integer) gc.getMethod("getVolumeTop").invoke(g)).intValue();
+                    r[3] = ((Integer) gc.getMethod("getControlsBottom").invoke(g)).intValue();
+                    r[4] = ((Integer) gc.getMethod("getProgressTop").invoke(g)).intValue();
+                    r[5] = ((Integer) gc.getMethod("getMediaButtonSize").invoke(g)).intValue();
+                    r[6] = ((Integer) gc.getMethod("getVolumeHeight").invoke(g)).intValue();
+                    r[7] = ((Integer) lc.getMethod("getTopInset").invoke(layout)).intValue();
+                    return r;
+                } catch (Throwable skip) {
+                    // 这个 session 没有/还没建好 SongColumn，试下一个
+                }
+            }
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    private static View playerControls0(Activity a) {
+        try {
+            return a == null ? null : id(a, "player_controls");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 上次设置的 translation 是否仍作用在同一批视图上（视图重建或 AM++ 重排把 translation 清掉时返回 false）。 */
+    private static boolean spacingTranslationsIntact(View pctl) {
+        try {
+            View h = sAppliedHostRef == null ? null : sAppliedHostRef.get();
+            if (h != null) {
+                if (!h.isAttachedToWindow()) return false;
+                if (Math.abs(h.getTranslationY() - sAppliedControlDy) > 0.5f) return false;
+                if (pctl != null && h != pctl && !isAncestorView(h, pctl)) return false;
+            } else if (pctl != null && Math.abs(pctl.getTranslationY() - sAppliedControlDy) > 0.5f) {
+                return false;
+            }
+            View v = sAppliedVolumeRef == null ? null : sAppliedVolumeRef.get();
+            if (v != null) {
+                if (!v.isAttachedToWindow()) return false;
+                if (Math.abs(v.getTranslationY() - sAppliedVolumeDy) > 0.5f) return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isAncestorView(View anc, View v) {
+        android.view.ViewParent p = v == null ? null : v.getParent();
+        int guard = 0;
+        while (p instanceof View && guard++ < 64) {
+            if (p == anc) return true;
+            p = ((View) p).getParent();
+        }
+        return false;
+    }
+
+    /** 视图未应用 translation 时的窗口 top（getLocationInWindow 的结果含 translation）。 */
+    private static float rawWinTop(View v, View dec) {
+        if (v == null) return 0f;
+        int[] p = new int[2];
+        v.getLocationInWindow(p);
+        float t = 0f;
+        View cur = v;
+        int guard = 0;
+        while (cur != null && guard++ < 64) {
+            t += cur.getTranslationY();
+            if (cur == dec) break;
+            android.view.ViewParent pp = cur.getParent();
+            cur = pp instanceof View ? (View) pp : null;
+        }
+        return p[1] - t;
+    }
+
     private static void tuneLandscapeSpacing(Activity a, boolean land) {
         try {
-            View dec = a == null ? null : a.getWindow().getDecorView();
+            // 2.0.16：只在「横屏 + 真的在播放页」时才动底部间距。
+            // 以前只要方向是横屏，在设置页/音质页/其他页面也会跑（哪怕视图树里刚好有同名 id），
+            // 几何拿不到时还会走 dp 兜底去平移。锁死后非播放页一律不碰。
+            if (!land || a == null) return;
+            if (!hasActivePlayerPage(a)) return;
+            View dec = a.getWindow().getDecorView();
             if (dec == null) return;
             int screenW = dec.getWidth() > 0 ? dec.getWidth()
                     : a.getResources().getDisplayMetrics().widthPixels;
@@ -2168,7 +2297,15 @@ public class LandscapeCore {
             sig = sig * 31 + (pctl0 == null ? 0 : pctl0.getHeight() * 137 + pctl0.getTop() * 11
                     + (pctl0 instanceof android.view.ViewGroup ? ((android.view.ViewGroup) pctl0).getChildCount() * 19 : 0));
             sig = sig * 31 + (pp0 == null ? 0 : pp0.getTop() * 13 + pp0.getHeight() * 23);
-            if (sig == sSpacingSig) return;
+            // 2.0.15：把关键视图的实例身份也算进签名。点「无损」徽标会跳一次页面再回来，
+            // 播放页视图被整棵重建、尺寸完全一样，旧签名不变就会跳过重算，translation 全丢 → UI 上移。
+            sig = sig * 31 + System.identityHashCode(pc0) * 3
+                    + System.identityHashCode(pctl0) * 5
+                    + System.identityHashCode(pp0) * 7;
+            if (sig == sSpacingSig && spacingTranslationsIntact(playerControls0(a))) return;
+            if (sig == sSpacingSig) {
+                AmLog.i(TAG, "spacing: translations lost (view rebuilt/AM++ re-place) -> re-apply");
+            }
             sSpacingSig = sig;
             java.util.ArrayList<View> all = new java.util.ArrayList<View>();
             collectViews(dec, all);
@@ -2194,41 +2331,106 @@ public class LandscapeCore {
             // 1.0.9 就是漏了这种布局，导致随机/循环动了、中间三个反而没动。
             View controlHost = controls != null ? controls : playerControls;
             float d = a.getResources().getDisplayMetrics().density;
-            float controlDy = land ? LAND_CONTROLS_DY_DP * d : 0f;
-            float volumeDy = land ? LAND_VOLUME_DY_DP * d : 0f;
-            float rowDy = land ? LAND_PLAY_ROW_DY_DP * d : 0f;
-            float modeDy = land ? (LAND_CONTROLS_DY_DP + LAND_PLAY_ROW_DY_DP) * d : 0f;
-            // 固定 dp 下移在 520dpi / 1280 高的 K80U 上会把音量条压到距底边 6px。
-            // 按音量条的实际底边反推一个全局上移量，整块底部组件一起抬，
-            // 保持进度、无损徽标、播放行、音量条之间的相对间距不变。
-            float bottomShift = 0f;
-            if (land && volume != null) {
-                int[] vp = inWin(volume);
-                float currentVolumeDy = volume.getTranslationY();
-                float baseBottom = vp[1] + volume.getHeight() - currentVolumeDy;
-                float safeBottom = Math.max(36f, 12f * d);
-                float allowedVolumeDy = screenH - safeBottom - baseBottom;
-                if (allowedVolumeDy < volumeDy) {
-                    bottomShift = Math.max(allowedVolumeDy - volumeDy, -48f * d);
-                    controlDy += bottomShift;
-                    volumeDy += bottomShift;
-                    rowDy += bottomShift;
-                    modeDy += bottomShift;
-                    if (Math.abs(bottomShift - sLastBottomShift) > 1f) {
-                        sLastBottomShift = bottomShift;
-                        AmLog.i(TAG, "bottom safe shift=" + bottomShift
-                                + " screenH=" + screenH + " baseBottom=" + baseBottom
-                                + " safe=" + safeBottom + " volBottom=" + (vp[1] + volume.getHeight()));
+            float controlDy;
+            float volumeDy;
+            float rowDy;
+            float modeDy;
+            // 2.0.14：横屏这组底部控件的坐标本来就是 AM++ 的 TabletSongColumnLayout 算出来的
+            // （TabletArtworkLayoutPolicy.songColumn → SongColumn：progressTop / progressHeight /
+            //  mediaTop / mediaButtonSize / volumeTop / volumeHeight / controlsBottom）。
+            // 直接读 AM++ 这次排好的几何当基准，把「徽标行 → 播放行 → 音量条」按底边反推：
+            //   底边 safeBottom(12dp) → 音量条(volumeHeight) → gap 6dp → 播放行(mediaButtonSize)
+            //   → gap 8dp → seek_bar_controls 底边
+            // 徽标在不在（人声分离开/关时 AM++ 自己会改 progressHeight）都能自动贴底，
+            // 且恒等式 modeDy == controlDy + rowDy 天生成立（播放行绝对位移 = controlHost + 行内）。
+            int[] g = land ? amppSongGeometry() : null;
+            boolean geomOk = false;
+            float gControl = 0f, gVolume = 0f, gRow = 0f, gMode = 0f;
+            if (land && g != null && volume != null && playerControls != null) {
+                try {
+                    int ph = g[0];                     // progressHeight：seek_bar_controls 高度
+                    int mediaOff = g[1] - g[4];        // mediaTop - progressTop
+                    int volOff = g[2] - g[4];          // volumeTop - progressTop
+                    int mediaH = g[5];                 // mediaButtonSize
+                    int volH = g[6];                   // volumeHeight
+                    if (ph > 0 && mediaOff > 0 && volOff >= mediaOff && mediaH > 0 && volH > 0) {
+                        float rawTop = rawWinTop(playerControls, dec);
+                        float safeBottom = Math.max(36f, 12f * d);
+                        float gapVP = 6f * d;
+                        float gapPB = 8f * d;
+                        float targetVolTop = screenH - safeBottom - volH;
+                        float targetPlayTop = targetVolTop - gapVP - mediaH;
+                        float targetSeekBottom = targetPlayTop - gapPB;
+                        float rawSeekBottom = rawTop + ph;
+                        float rawMediaTop = rawTop + mediaOff;
+                        float rawVolTop = rawTop + volOff;
+                        gControl = targetSeekBottom - rawSeekBottom;
+                        gRow = targetPlayTop - rawMediaTop - gControl;
+                        gMode = targetPlayTop - rawMediaTop;
+                        gVolume = targetVolTop - rawVolTop;
+                        geomOk = true;
+                        if (Math.abs(gControl - sLastGeomControl) > 0.5f
+                                || Math.abs(gRow - sLastGeomRow) > 0.5f
+                                || Math.abs(gVolume - sLastGeomVolume) > 0.5f) {
+                            sLastGeomControl = gControl;
+                            sLastGeomRow = gRow;
+                            sLastGeomVolume = gVolume;
+                            AmLog.i(TAG, "geom: rawTop=" + rawTop + " ph=" + ph
+                                    + " mediaOff=" + mediaOff + " volOff=" + volOff
+                                    + " mediaH=" + mediaH + " volH=" + volH
+                                    + " -> controlDy=" + gControl + " rowDy=" + gRow
+                                    + " modeDy=" + gMode + " volumeDy=" + gVolume
+                                    + " screenH=" + screenH);
+                        }
                     }
+                } catch (Throwable t) {
+                    geomOk = false;
                 }
             }
-            // K80U 这类 1280 高 / 520dpi 的机器，全局 bottomShift 把播放行一起往上顶，
-            // 播放键顶到「无损 / Dolby Atmos」下沿（实测 badge bottom=1053、play top=1047）。
-            // 同时播放行比下面随机/循环那一行高 33px，完全没对齐。这里只把播放/上一首/下一首
-            // 这组小按钮再下移 10dp，让它和随机/循环同心中线，且与徽标拉开约 26px。
-            if (land && screenH >= 1200 && d >= 3.0f) {
-                rowDy += 10f * d;
+            if (geomOk) {
+                controlDy = gControl;
+                rowDy = gRow;
+                modeDy = gMode;
+                volumeDy = gVolume;
+            } else {
+                // 读不到 AM++ 的 SongColumn（AM++ 版本变了/会话还没建好）时退回 2.0.11 的固定 dp 方案
+                if (land && !sGeomMissLogged) {
+                    sGeomMissLogged = true;
+                    AmLog.i(TAG, "geom: SongColumn unavailable -> fallback dp spacing");
+                }
+                controlDy = land ? LAND_CONTROLS_DY_DP * d : 0f;
+                volumeDy = land ? LAND_VOLUME_DY_DP * d : 0f;
+                rowDy = land ? LAND_PLAY_ROW_DY_DP * d : 0f;
+                modeDy = land ? (LAND_CONTROLS_DY_DP + LAND_PLAY_ROW_DY_DP) * d : 0f;
+                float bottomShift = 0f;
+                if (land && volume != null) {
+                    int[] vp = inWin(volume);
+                    float currentVolumeDy = volume.getTranslationY();
+                    float baseBottom = vp[1] + volume.getHeight() - currentVolumeDy;
+                    float safeBottom = Math.max(36f, 12f * d);
+                    float allowedVolumeDy = screenH - safeBottom - baseBottom;
+                    if (allowedVolumeDy < volumeDy) {
+                        bottomShift = Math.max(allowedVolumeDy - volumeDy, -48f * d);
+                        controlDy += bottomShift;
+                        volumeDy += bottomShift;
+                        rowDy += bottomShift;
+                        modeDy += bottomShift;
+                        if (Math.abs(bottomShift - sLastBottomShift) > 1f) {
+                            sLastBottomShift = bottomShift;
+                            AmLog.i(TAG, "bottom safe shift=" + bottomShift
+                                    + " screenH=" + screenH + " baseBottom=" + baseBottom
+                                    + " safe=" + safeBottom + " volBottom=" + (vp[1] + volume.getHeight()));
+                        }
+                    }
+                }
+                if (land && screenH >= 1200 && d >= 3.0f) {
+                    rowDy += 10f * d;
+                }
             }
+            sAppliedHostRef = controlHost == null ? null : new java.lang.ref.WeakReference<View>(controlHost);
+            sAppliedVolumeRef = volume == null ? null : new java.lang.ref.WeakReference<View>(volume);
+            sAppliedControlDy = controlDy;
+            sAppliedVolumeDy = volumeDy;
             if (controlHost != null) {
                 if (Math.abs(controlHost.getTranslationY() - controlDy) > 0.5f) {
                     controlHost.setTranslationY(controlDy);
@@ -2643,21 +2845,6 @@ public class LandscapeCore {
         }
     }
 
-    private static View childContaining(ViewGroup host, String idName) {
-        if (host == null) return null;
-        try {
-            for (int i = 0; i < host.getChildCount(); i++) {
-                View ch = host.getChildAt(i);
-                java.util.List<View> all = new java.util.ArrayList<View>();
-                collectViews(ch, all);
-                for (int j = 0; j < all.size(); j++) {
-                    if (idName.equals(nameOf(all.get(j)))) return ch;
-                }
-            }
-        } catch (Throwable t) {
-        }
-        return null;
-    }
 
     private static String nameOf(View v) {
         try {
@@ -2720,7 +2907,6 @@ public class LandscapeCore {
     private static int sQLyricsColVis = -1;
     private static java.lang.ref.WeakReference<View> sQPcRef;
     private static float sQPcTy;
-    private static int sPCNormalTop = -1;
     private static int sQPcVis = -1;
     // 队列页里这三块在“缩小版 iPad 双栏”里不需要：顶部小封面行、随机/循环按钮、底部播放控制条
     private static final String[] sQHideIds = {"current_player_item", "player_action_buttons", "controls"};
@@ -2754,11 +2940,6 @@ public class LandscapeCore {
     private static java.lang.ref.WeakReference<View> sQBtnComment;
     private static java.lang.ref.WeakReference<View> sQBtnQueue;
 
-    private static void missTick(String why) {
-        sQMiss++;
-        if (sQApplied) AmLog.i(TAG, "dock release: " + why);
-        restoreQueuePanel();
-    }
 
     /**
      * 浮动按钮（评论/队列）一直「点不动」：层级里它们在最上面，但实测 tap 根本落不到它们身上。
@@ -2816,6 +2997,10 @@ public class LandscapeCore {
         sRightQueueRef = null;
         sMatPaneRef = null;
         sSpacingSig = 0;
+        sAppliedHostRef = null;
+        sAppliedVolumeRef = null;
+        sAppliedControlDy = Float.MIN_VALUE;
+        sAppliedVolumeDy = Float.MIN_VALUE;
         // 2.0.1：Activity 重建后旧 FM 已 destroyed，缓存一并作废，下次重新扫新 Activity 的 FM。
         sFmRef = null;
         sFmActRef = null;
@@ -3232,257 +3417,6 @@ public class LandscapeCore {
         if (sOrientationChangedAtMs > 0 && nowQ - sOrientationChangedAtMs < 300L) return;
         maybePrewarmQueue(a);
         autoCaptureQueue(a);
-        if (!QUEUE_DOCK_ENABLED) return;
-        if (!sDockEnabled) {
-            if (sForceQ) AmLog.i(TAG, "dock skip: sDockEnabled=false");
-            restoreQueuePanel();
-            return;
-        }
-        try {
-            // 记住“平时”播放卡在 host 里的 top（没开队列时才有意义）
-            if (!sQApplied) {
-                View pcProbe = id(a, "player_container");
-                if (pcProbe != null && pcProbe.getTop() > 0) sPCNormalTop = pcProbe.getTop();
-            }
-            boolean land = a.getResources().getConfiguration().orientation
-                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-            View host = id(a, "player_fragments_host");
-            View lyrics = id(a, "lyrics_main_content");
-            if (!land || !(host instanceof ViewGroup) || lyrics == null) {
-                missTick(!land ? "portrait" : (host == null ? "no host" : "no lyrics"));
-                return;
-            }
-            View panel = sQPanelRef == null ? null : sQPanelRef.get();
-            if (panel == null || panel.getParent() != host) {
-                panel = childContaining((ViewGroup) host, "queue_main_content");
-            }
-            if (sForceQ && panel != null && panel.getVisibility() != View.VISIBLE) {
-                panel.setVisibility(View.VISIBLE);
-                panel.requestLayout();
-            }
-            if (panel == null || panel.getVisibility() != View.VISIBLE
-                    || lyrics.getWidth() == 0 || host.getWidth() == 0) {
-                missTick("panel=" + (panel == null ? "null" : panel.getClass().getSimpleName())
-                        + " vis=" + (panel == null ? -1 : panel.getVisibility())
-                        + " lyricsW=" + lyrics.getWidth() + " hostW=" + host.getWidth());
-                return;
-            }
-            sQMiss = 0;
-
-            int[] hl = inWin(host);
-            int[] rl = inWin(lyrics);
-            int targetLeft = rl[0];
-            if (!sQApplied && !sQNativeLogged) {
-                sQNativeLogged = true;
-                int[] np = inWin(panel);
-                AmLog.i(TAG, "native queue: panel=[" + np[0] + "," + np[1] + "]["
-                        + panel.getWidth() + "x" + panel.getHeight() + "]");
-                logQueueList("native", panel);
-            }
-            int targetW = lyrics.getWidth();
-            int targetH = host.getHeight();
-
-            if (sQOrigW == Integer.MIN_VALUE) {
-                ViewGroup.LayoutParams lp0 = panel.getLayoutParams();
-                sQOrigW = lp0.width;
-                sQOrigH = lp0.height;
-                if (lp0 instanceof ViewGroup.MarginLayoutParams) {
-                    ViewGroup.MarginLayoutParams m = (ViewGroup.MarginLayoutParams) lp0;
-                    sQOrigMl = m.leftMargin;
-                    sQOrigMt = m.topMargin;
-                    sQOrigMr = m.rightMargin;
-                    sQOrigMb = m.bottomMargin;
-                }
-                sQPanelRef = new java.lang.ref.WeakReference<View>(panel);
-            }
-
-            ViewGroup.LayoutParams lp = panel.getLayoutParams();
-            boolean dirty = lp.width != targetW || lp.height != targetH;
-            if (lp instanceof ViewGroup.MarginLayoutParams) {
-                ViewGroup.MarginLayoutParams m = (ViewGroup.MarginLayoutParams) lp;
-                if (m.leftMargin != 0 || m.topMargin != 0 || m.rightMargin != 0 || m.bottomMargin != 0) {
-                    m.setMargins(0, 0, 0, 0);
-                    dirty = true;
-                }
-            }
-            if (dirty) {
-                lp.width = targetW;
-                lp.height = targetH;
-                panel.setLayoutParams(lp);
-            }
-
-            View qParent = (View) panel.getParent();
-            int[] pal = inWin(qParent);
-            float baseX = pal[0] + panel.getLeft();
-            float baseY = pal[1] + panel.getTop();
-            float tx = targetLeft - baseX;
-            float ty = hl[1] - baseY;
-            if (Math.abs(panel.getTranslationX() - tx) > 0.5f) panel.setTranslationX(tx);
-            if (Math.abs(panel.getTranslationY() - ty) > 0.5f) panel.setTranslationY(ty);
-
-            // 一次性打印 player_root 的绘制顺序（谁盖住了队列面板就能一眼看出）
-            if (!sQRootLogged) {
-                sQRootLogged = true;
-                View root = id(a, "player_root");
-                if (root instanceof ViewGroup) {
-                    ViewGroup rg = (ViewGroup) root;
-                    StringBuilder sb = new StringBuilder("player_root children=" + rg.getChildCount() + ":");
-                    for (int i = 0; i < rg.getChildCount(); i++) {
-                        View c = rg.getChildAt(i);
-                        int[] cw = inWin(c);
-                        sb.append("[").append(i).append(" ").append(c.getClass().getSimpleName())
-                                .append(" id=").append(idName(c)).append(" v=").append(c.getVisibility())
-                                .append(" a=").append(c.getAlpha())
-                                .append(" ").append(c.getWidth()).append("x").append(c.getHeight())
-                                .append(" @").append(cw[0]).append(",").append(cw[1]).append("]");
-                    }
-                    AmLog.i(TAG, sb.toString());
-                }
-            }
-
-            // 收起面板里不属于列表的部件（GONE，让 ConstraintLayout 把它们折叠掉，列表自然铺满）
-            for (int i = 0; i < sQHideIds.length; i++) {
-                View hv = sQHideRefs[i] == null ? null : sQHideRefs[i].get();
-                if (hv == null) {
-                    hv = findInside(panel, sQHideIds[i]);
-                    if (hv != null) {
-                        sQHideVis[i] = hv.getVisibility();
-                        sQHideRefs[i] = new java.lang.ref.WeakReference<View>(hv);
-                    }
-                }
-                if (hv != null && hv.getVisibility() != View.GONE) hv.setVisibility(View.GONE);
-            }
-
-            // 列表原本 paddingBottom=352（给底部控制条让位），清掉才看得见行
-            View rv = findInside(panel, "queue_main_content");
-            if (rv != null) {
-                if (sQRvRef == null || sQRvRef.get() != rv) {
-                    sQRvPad = new int[]{rv.getPaddingLeft(), rv.getPaddingTop(),
-                            rv.getPaddingRight(), rv.getPaddingBottom()};
-                    sQRvRef = new java.lang.ref.WeakReference<View>(rv);
-                }
-                if (rv.getPaddingLeft() != 0 || rv.getPaddingTop() != 0
-                        || rv.getPaddingRight() != 0 || rv.getPaddingBottom() != 0) {
-                    rv.setPadding(0, 0, 0, 0);
-                }
-                if (rv instanceof ViewGroup && ((ViewGroup) rv).getClipToPadding()) {
-                    ((ViewGroup) rv).setClipToPadding(false);
-                }
-                Object holder = rv.getParent();
-                if (holder instanceof View) {
-                    zeroGradientFade((View) holder);
-                    killGradientMasks((View) holder);
-                    try {
-                        java.lang.reflect.Method m = holder.getClass().getMethod(
-                                "setCanvasLayerPaint", android.graphics.Paint.class);
-                        m.invoke(holder, new Object[]{null});
-                        ((View) holder).invalidate();
-                        if (!sQLayerCleared) {
-                            sQLayerCleared = true;
-                            AmLog.i(TAG, "queue holder canvasLayerPaint cleared");
-                        }
-                    } catch (Throwable t) {
-                        AmLog.e(TAG, "clear canvasLayerPaint FAILED", t);
-                    }
-                }
-            }
-
-            // 歌词整列隐藏：歌词列在 host 之外的另一条 FragmentContainerView 上，
-            // 只把 lyrics_main_content 设 INVISIBLE 时外层容器（带背景/底色）仍然绘制，
-            // 会把队列行盖住 —— 这里顺着单子节点链爬到列根，整根隐掉。
-            hideLyricsColumnRoot(host, lyrics, panel);
-
-            // 歌词整列隐藏（它绘制在后，会盖住队列）
-            View rightCol = null;
-            View v = lyrics;
-            while (v != null) {
-                ViewParent p = v.getParent();
-                if (p == host) { rightCol = v; break; }
-                if (!(p instanceof View)) break;
-                v = (View) p;
-            }
-            if (rightCol != null && rightCol != panel) {
-                if (sQRightColRef == null || sQRightColRef.get() != rightCol) {
-                    sQRightColOrigVis = rightCol.getVisibility();
-                    sQRightColRef = new java.lang.ref.WeakReference<View>(rightCol);
-                }
-                if (rightCol.getVisibility() != View.INVISIBLE) rightCol.setVisibility(View.INVISIBLE);
-            }
-            // 整列歌词本体也直接藏掉（有时歌词不在 host 的直接子节点下，祖先找不到）
-            if (sQLyricsRef == null || sQLyricsRef.get() != lyrics) {
-                sQLyricsOrigVis = lyrics.getVisibility();
-                sQLyricsRef = new java.lang.ref.WeakReference<View>(lyrics);
-            }
-            if (lyrics.getVisibility() != View.INVISIBLE) lyrics.setVisibility(View.INVISIBLE);
-
-            // 左栏拉回正常位置（队列态 AM 会把播放卡整体下移，父级又裁切，封面就没了）
-            View pc = id(a, "player_container");
-            if (pc != null) {
-                if (sQPcRef == null || sQPcRef.get() != pc) {
-                    sQPcTy = pc.getTranslationY();
-                    sQPcVis = pc.getVisibility();
-                    sQPcRef = new java.lang.ref.WeakReference<View>(pc);
-                }
-                if (pc.getVisibility() != View.VISIBLE) pc.setVisibility(View.VISIBLE);
-                int[] cl = inWin(pc);
-                float baseTy = cl[1] - pc.getTranslationY();
-                // 队列态 AM 会把播放卡顶到屏幕最上面（封面被屏幕上沿裁掉），
-                // 所以要拉回“平时”的位置。平时的高度在没开队列时记下来。
-                int wantTop = sPCNormalTop > 0 ? sPCNormalTop : pc.getTop();
-                float pty = (hl[1] + wantTop) - baseTy;
-                if (Math.abs(pc.getTranslationY() - pty) > 1f) pc.setTranslationY(pty);
-                if (pc instanceof ViewGroup && ((ViewGroup) pc).getClipChildren()) {
-                    ((ViewGroup) pc).setClipChildren(false);
-                }
-            }
-            // 右列浮层：自建一块只盖右列的 FrameLayout（1299,0,1421×1280），列表和表头挂进去。
-            // 0.3.17 用户实测「可以滑动了」，说明这条路的热区是对的；0.3.20 的扩宽 host 反而把列搞乱。
-            View qRv = findInside(panel, "queue_main_content");
-            if (qRv == null) qRv = sQLiftRv == null ? null : sQLiftRv.get();
-            View qHdr = findInside(panel, "sticky_header_clip_container");
-            if (qHdr == null) qHdr = sQHdrRef == null ? null : sQHdrRef.get();
-            android.widget.FrameLayout ov = ensureQueueOverlay(a, panel);
-            if (ov != null) {
-                int colW = ov.getWidth() > 0 ? ov.getWidth() : panel.getWidth();
-                int colH = ov.getHeight() > 0 ? ov.getHeight() : panel.getHeight();
-                int hdrH = qHdr != null && qHdr.getHeight() > 0 ? qHdr.getHeight() : 224;
-                if (colW <= 0 || colH <= 0) {
-                    AmLog.i(TAG, "overlay not measured yet " + colW + "x" + colH);
-                } else {
-                    liftQueueHeader(ov, qHdr, colW);
-                    liftQueueList(ov, qRv, hdrH, colW, colH);
-                }
-            }
-            // 浮动按钮（评论/队列/翻译）盖在行上面，队列态直接藏掉
-            hideFloatButtons(a.getWindow().getDecorView());
-
-            resetArtwork(a, "artwork_container");
-            resetArtwork(a, "fullplayerSongImage");
-            resetArtwork(a, "artwork_image");
-
-            if (!sQApplied) {
-                sQApplied = true;
-                AmLog.i(TAG, "queue dock v2: panel=" + panel.getClass().getSimpleName()
-                        + " parent=" + (panel.getParent() == null ? "null"
-                        : panel.getParent().getClass().getSimpleName())
-                        + " -> [" + targetLeft + "," + (int) ty + "][" + targetW + "x" + targetH + "]"
-                        + " rv=" + (rv == null ? "null" : rv.getWidth() + "x" + rv.getHeight()));
-                revealSubtree(panel, 0);
-                logQueueDock(panel, rv);
-                dumpDock(panel);
-                // 队列刚打开时补几次，避免等下一次 500ms tick 才摆正
-                if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
-                for (int k = 1; k <= 3; k++) {
-                    sHandler.postDelayed(new Runnable() {
-                        public void run() {
-                            if (sQApplied && sActivity != null) queueTweak(sActivity);
-                        }
-                    }, 120L * k);
-                }
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "queueTweak FAILED", t);
-        }
     }
 
     /** 队列页整块搬过来后，把 AM 转场残留的低 alpha 拉回（共享元素/入场淡入跳过时会留 0.x）。 */
@@ -3501,44 +3435,6 @@ public class LandscapeCore {
         }
     }
 
-    /** 停靠后打一份队列面板结构 + 列表适配器状态，用来定位「列表没有行」。 */
-    /** 爬到歌词列的根：一直向上走，直到再上一级已经是「包含队列面板」的公共父级
-     *  （也就是 player_root）为止；这样歌词列的底色/渐变背景、翻译按钮等会一起消失。 */
-    private static void hideLyricsColumnRoot(View host, View lyrics, View panel) {
-        try {
-            View node = lyrics;
-            for (int i = 0; i < 12; i++) {
-                ViewParent p = node.getParent();
-                if (!(p instanceof ViewGroup)) break;
-                ViewGroup g = (ViewGroup) p;
-                if (g == host) break;
-                if (containsView(g, panel)) break;
-                node = g;
-            }
-            if (node == lyrics) return;
-            if (sQLyricsColRef == null || sQLyricsColRef.get() != node) {
-                sQLyricsColVis = node.getVisibility();
-                sQLyricsColRef = new java.lang.ref.WeakReference<View>(node);
-                ViewGroup g = (ViewGroup) node.getParent();
-                StringBuilder sb = new StringBuilder("lyrics col root="
-                        + node.getClass().getSimpleName() + " id=" + idName(node)
-                        + " " + node.getWidth() + "x" + node.getHeight()
-                        + " parent=" + g.getClass().getSimpleName()
-                        + " id=" + idName(g) + " size=" + g.getWidth() + "x" + g.getHeight()
-                        + " children=");
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    View c = g.getChildAt(i);
-                    sb.append("[").append(i).append(" ").append(c.getClass().getSimpleName())
-                            .append(" id=").append(idName(c)).append(" v=").append(c.getVisibility())
-                            .append(" ").append(c.getWidth()).append("x").append(c.getHeight()).append("]");
-                }
-                AmLog.i(TAG, sb.toString());
-            }
-            if (node.getVisibility() != View.INVISIBLE) node.setVisibility(View.INVISIBLE);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "hideLyricsColumnRoot FAILED", t);
-        }
-    }
 
     private static boolean containsView(ViewGroup g, View target) {
         ViewParent p = target.getParent();
@@ -3586,81 +3482,7 @@ public class LandscapeCore {
         }
     }
 
-    /** AlphaGradientFrameLayout 的上下渐隐是 DST_IN 遮罩：AM 按「controls 顶部」算渐隐高度，
-     *  我们把 controls 收起后它的 getTop()==0，渐隐长度直接等于整列高度 —— 于是整列被啃成透明，
-     *  只剩背景色，看着像「行没画出来」。这里把它的 4 个开关字段（top/bottom/left/right fade）
-     *  全部置 false，dispatchDraw 就走最普通的路径，完全不画遮罩。 */
-    private static void hideQueueFloatButtons(View root) {
-        try {
-            int w = root.getWidth();
-            int h = root.getHeight();
-            java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
-            View tv = findByIdName(root, "translations_button");
-            if (tv != null && tv.getVisibility() == View.VISIBLE && tv.getWidth() > 0) hits.add(tv);
-            collectFloatButtons(root, w, h, hits);
-            for (int i = 0; i < sQFloatRefs.length; i++) {
-                if (i < hits.size()) {
-                    View v = hits.get(i);
-                    if (sQFloatRefs[i] == null || sQFloatRefs[i].get() != v) {
-                        sQFloatVis[i] = v.getVisibility();
-                        sQFloatRefs[i] = new java.lang.ref.WeakReference<View>(v);
-                    }
-                    if (v.getVisibility() != View.INVISIBLE) v.setVisibility(View.INVISIBLE);
-                } else if (sQFloatRefs[i] != null) {
-                    View old = sQFloatRefs[i].get();
-                    if (old != null && sQFloatVis[i] >= 0) old.setVisibility(sQFloatVis[i]);
-                    sQFloatRefs[i] = null;
-                    sQFloatVis[i] = -1;
-                }
-            }
-            if (!sQFloatLogged && hits.size() > 0) {
-                sQFloatLogged = true;
-                StringBuilder sb = new StringBuilder("queue float buttons hidden (" + hits.size() + "):");
-                for (View v : hits) {
-                    int[] p = inWin(v);
-                    sb.append(" [").append(idName(v)).append(" ").append(v.getClass().getSimpleName())
-                      .append(" ").append(v.getWidth()).append("x").append(v.getHeight())
-                      .append(" @").append(p[0]).append(",").append(p[1]).append("]");
-                }
-                AmLog.i(TAG, sb.toString());
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "hideQueueFloatButtons FAILED", t);
-        }
-    }
 
-    /** 把 host 扩到整屏宽，让 1421 宽的队列列完整落在 host 内（竖屏就是这么合适的）。 */
-    private static void widenQueueHost(View host) {
-        try {
-            if (host == null) return;
-            ViewGroup.LayoutParams lp = host.getLayoutParams();
-            if (lp == null) return;
-            if (sQHostRef == null || sQHostRef.get() != host) {
-                sQHostW = lp.width;
-                sQHostH = lp.height;
-                sQHostRef = new java.lang.ref.WeakReference<View>(host);
-            }
-            int wantW = 2772;
-            if (lp.width != wantW) {
-                lp.width = wantW;
-                host.setLayoutParams(lp);
-                host.requestLayout();
-                AmLog.i(TAG, "host widened to " + wantW + " (was " + sQHostW + ")");
-            }
-            if (host instanceof ViewGroup) {
-                ViewGroup hg = (ViewGroup) host;
-                if (hg.getClipChildren()) hg.setClipChildren(false);
-                if (hg.getClipToPadding()) hg.setClipToPadding(false);
-            }
-            ViewParent hp = host.getParent();
-            if (hp instanceof ViewGroup) {
-                ViewGroup hpg = (ViewGroup) hp;
-                if (hpg.getClipChildren()) hpg.setClipChildren(false);
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "widenQueueHost FAILED", t);
-        }
-    }
 
     private static void restoreQueueHost() {
         try {
@@ -3784,20 +3606,6 @@ public class LandscapeCore {
         if (n > 0) AmLog.i(TAG, "float buttons restored n=" + n);
     }
 
-    /** 隐藏列表最上面的「历史记录 / 清除」那一行（iPad 版没有它）。 */
-    private static void hideHistoryRow(View rv) {
-        try {
-            if (!(rv instanceof ViewGroup)) return;
-            View h = findByIdName(rv, "header_history_container");
-            if (h == null) return;
-            if (sQHistRef == null || sQHistRef.get() != h) {
-                sQHistVis = h.getVisibility();
-                sQHistRef = new java.lang.ref.WeakReference<View>(h);
-            }
-            if (h.getVisibility() != View.GONE) h.setVisibility(View.GONE);
-        } catch (Throwable t) {
-        }
-    }
 
     /** 兜底修复：离开队列后这两个浮动按钮必须是 VISIBLE + 可点，否则用户点是死键。 */
     private static void repairFloatButtons(View root) {
@@ -3871,6 +3679,8 @@ public class LandscapeCore {
     private static java.lang.ref.WeakReference<View> sPrewarmClearRef;
     private static java.lang.ref.WeakReference<Object> sPrewarmFragRef;
     private static java.lang.ref.WeakReference<Object> sPrewarmParentRef;
+    /** 2.0.7：预热 fragment 实际挂进去的 FragmentManager（可能是 PlayerMainFragment 的 childFM）。 */
+    private static java.lang.ref.WeakReference<Object> sPrewarmFmRef;
     private static boolean sPrewarmReady;
     private static boolean sPrewarmUsed;
     private static boolean sPrewarmFailed;
@@ -3891,6 +3701,7 @@ public class LandscapeCore {
      *  findByIdName 会跳过带这个 tag 的子树，避免污染正常队列查找。 */
     private static void maybePrewarmQueue(Activity a) {
         if (a == null || sIpqOn || sPrewarmFailed) return;
+        if (!hasActivePlayerPage(a)) return;
         View decor = null;
         try { decor = a.getWindow().getDecorView(); } catch (Throwable ignore) {}
         android.widget.FrameLayout root = sPrewarmRootRef == null ? null : sPrewarmRootRef.get();
@@ -4137,9 +3948,23 @@ public class LandscapeCore {
         return null;
     }
 
+    /** 2.0.9：按 Class 缓存继承链方法表。queueTweak/prewarm/fragViewOf 之前每 tick 都会
+     *  getDeclaredMethods()/getMethods() 整表重建，类名混淆扫描时会明显卡主线程。 */
+    private static final java.util.WeakHashMap<Class<?>, java.util.List<Method>> sAllMethodsCache =
+            new java.util.WeakHashMap<Class<?>, java.util.List<Method>>();
+    private static final java.util.WeakHashMap<Class<?>, java.util.List<Method>> sViewGettersCache =
+            new java.util.WeakHashMap<Class<?>, java.util.List<Method>>();
+    private static final java.util.WeakHashMap<Class<?>, Method> sChildFmAccessorCache =
+            new java.util.WeakHashMap<Class<?>, Method>();
+
     /** 继承链上的全部方法（含非 public）。7.1.0 里 FragmentTransaction.add 是包级可见的
      *  e(I, Fragment, String)，getMethods() 根本看不到，这就是 1.6.3 扫不到 FM 的原因。 */
     private static java.util.List<Method> allMethods(Class<?> c) {
+        if (c == null) return java.util.Collections.emptyList();
+        synchronized (sAllMethodsCache) {
+            java.util.List<Method> hit = sAllMethodsCache.get(c);
+            if (hit != null) return hit;
+        }
         java.util.ArrayList<Method> out = new java.util.ArrayList<Method>();
         java.util.HashSet<String> seen = new java.util.HashSet<String>();
         for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
@@ -4154,7 +3979,68 @@ public class LandscapeCore {
                 if (seen.add(key)) out.add(m);
             }
         } catch (Throwable ignore) {}
-        return out;
+        java.util.List<Method> result = java.util.Collections.unmodifiableList(out);
+        synchronized (sAllMethodsCache) {
+            sAllMethodsCache.put(c, result);
+        }
+        return result;
+    }
+
+    /** 0 参、非 static、返回 View 的 getter（getView / getRootView 等）。fragViewOf 每次 tick
+     *  都会挑面积最大的那个；缓存候选表后不再反复扫描整张方法表。 */
+    private static java.util.List<Method> viewGetterMethods(Class<?> c) {
+        if (c == null) return java.util.Collections.emptyList();
+        synchronized (sViewGettersCache) {
+            java.util.List<Method> hit = sViewGettersCache.get(c);
+            if (hit != null) return hit;
+        }
+        java.util.ArrayList<Method> out = new java.util.ArrayList<Method>();
+        for (Method m : allMethods(c)) {
+            if (m.getParameterTypes().length != 0) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            if (!View.class.isAssignableFrom(m.getReturnType())) continue;
+            out.add(m);
+        }
+        java.util.List<Method> result = java.util.Collections.unmodifiableList(out);
+        synchronized (sViewGettersCache) {
+            sViewGettersCache.put(c, result);
+        }
+        return result;
+    }
+
+    /** Fragment 的 childFragmentManager getter 按类缓存；getMethod 失败也缓存为 null，避免每 tick 异常。 */
+    private static Method childFmAccessor(Class<?> c) {
+        if (c == null) return null;
+        synchronized (sChildFmAccessorCache) {
+            if (sChildFmAccessorCache.containsKey(c)) return sChildFmAccessorCache.get(c);
+        }
+        Method hit = null;
+        try {
+            hit = c.getMethod("getChildFragmentManager");
+            hit.setAccessible(true);
+        } catch (Throwable ignore) {
+            hit = null;
+        }
+        synchronized (sChildFmAccessorCache) {
+            sChildFmAccessorCache.put(c, hit);
+        }
+        return hit;
+    }
+
+    /** 2.0.9：当前活跃 Fragment 树里有没有「视图仍挂在窗口上」的 PlayerMainFragment。
+     *  设置/音频质量页是 NavHost 的另一个 destination，切过去后这里返回 false。 */
+    private static boolean hasActivePlayerPage(Activity a) {
+        if (a == null) return false;
+        try {
+            Object fm = findActivityFragmentManager(a);
+            Object p = findPlayerMainFragment(fm, 0);
+            if (p == null) return false;
+            View v = fragViewOf(p);
+            return v != null && v.isAttachedToWindow();
+        } catch (Throwable t) {
+            // 探测异常时保守放行，避免误杀正常播放页的 UI 修正
+            return true;
+        }
     }
 
     /** 事务类上的 add(int, fragment, String[, int]) */
@@ -4413,7 +4299,9 @@ public class LandscapeCore {
         for (Object f : list) {
             if (f == null) continue;
             try {
-                Object child = f.getClass().getMethod("getChildFragmentManager").invoke(f);
+                Method gm = childFmAccessor(f.getClass());
+                if (gm == null) continue;
+                Object child = gm.invoke(f);
                 Object hit = findPlayerMainFragment(child, depth + 1);
                 if (hit != null) return hit;
             } catch (Throwable ignore) {}
@@ -4566,48 +4454,53 @@ public class LandscapeCore {
                 AmLog.i(TAG, "prewarm: reuse probe failed " + t);
             }
             Object parent = findPlayerMainFragment(fm, 0);
-            View parentView = null;
-            if (parent != null) {
-                try {
-                    // getView 的名字也被抹了：找 0 参、返回 View 的方法。
-                    for (Method m : parent.getClass().getMethods()) {
-                        if (m.getParameterTypes().length != 0) continue;
-                        if (!View.class.isAssignableFrom(m.getReturnType())) continue;
-                        Object v = m.invoke(parent);
-                        if (v instanceof View && ((View) v).getWidth() > 0) { parentView = (View) v; break; }
-                    }
-                } catch (Throwable ignore) {}
-            }
             if (parent == null) {
-                AmLog.i(TAG, "prewarm: no PlayerMainFragment, mount on decor list="
+                // 2.0.8：没有 PlayerMainFragment 时绝不退回 DecorView 预热。
+                // 实测路径：设置 → 音频质量(AudioQualitySettingsFragment) 时 tick 仍调到这里，
+                // Activity FM 的宿主容器不是 DecorView，把 root 挂到 DecorView 后 commitNow
+                // 找不到容器 id，抛 No view found；即使 catch 住，FM 已留下 pending add，
+                // 随后 Handler 再执行一次就是 FATAL（20:59:29 实机栈）。
+                AmLog.i(TAG, "prewarm: no PlayerMainFragment -> skip list="
                         + fragNames(findFragmentList(fm)));
-            }
-            // 优先挂播放页父容器；它量不出来时退回 DecorView，避免整条预热因为
-            // 父 view 还没测量就直接失败。
-            ViewGroup pv = null;
-            // 2.0.1：容器必须真的挂在窗口层级里（isAttachedToWindow），否则 commit 时 FragmentManager
-            // 在 decor 里找不到这个 id，抛 "No view found for id … tag=amland_prewarm" 直接闪退
-            // （Issue #1 反馈的正是这条）。父容器没挂上就退回 decor；decor 也没挂上就放弃这次预热。
-            if (parentView instanceof ViewGroup
-                    && ((ViewGroup) parentView).getWidth() >= 400
-                    && ((ViewGroup) parentView).getHeight() >= 400
-                    && parentView.isAttachedToWindow()) {
-                pv = (ViewGroup) parentView;
-            } else if (dec instanceof ViewGroup && dec.isAttachedToWindow()) {
-                pv = (ViewGroup) dec;
-            }
-            if (pv == null) {
-                AmLog.i(TAG, "prewarm: no attached container parentView="
-                        + (parentView == null ? "null" : parentView.getClass().getSimpleName()
-                        + " attached=" + parentView.isAttachedToWindow()));
                 sPrewarmFailed = true;
                 return;
             }
+            // 2.0.10：必须用 PlayerMainFragment 真正根视图。2.0.9 实机日志里按方法表顺序
+            // 抓到的却是 704x704 的封面子视图，预热队列被挂进 artwork 容器并在屏幕内布局，
+            // 里面的 controls/player_controls/current_player_item 被 Activity.findViewById
+            // 先命中，歌词下沿从 928 被压到 880，底部按钮压住歌词。getView() 拿根视图，
+            // 再确认它确实包含 player_fragments_host。
+            View parentView = fragViewOf(parent);
+            boolean hasPlayerHost = false;
+            if (parentView != null) {
+                int hostRid = a.getResources().getIdentifier(
+                        "player_fragments_host", "id", a.getPackageName());
+                hasPlayerHost = hostRid != 0 && parentView.findViewById(hostRid) != null;
+            }
+            // 2.0.8：预热根只能挂在 PlayerMainFragment 自己的视图里，且容器必须真的挂窗、
+            // 量得出尺寸。不再兜底挂 DecorView：childFM 的宿主是父 fragment 的 view，
+            // Activity FM 的宿主是 content view，两个都和 DecorView 不是同一个查找起点。
+            if (!(parentView instanceof ViewGroup)
+                    || ((ViewGroup) parentView).getWidth() < 400
+                    || ((ViewGroup) parentView).getHeight() < 400
+                    || !parentView.isAttachedToWindow()
+                    || !hasPlayerHost) {
+                AmLog.i(TAG, "prewarm: invalid PlayerMainFragment root parentView="
+                        + (parentView == null ? "null" : parentView.getClass().getSimpleName()
+                        + " " + parentView.getWidth() + "x" + parentView.getHeight()
+                        + " attached=" + parentView.isAttachedToWindow()
+                        + " host=" + hasPlayerHost));
+                sPrewarmFailed = true;
+                return;
+            }
+            ViewGroup pv = (ViewGroup) parentView;
+            Object childFm = childFmOf(parent);
+            Object txFm = childFm != null ? childFm : fm;
+            View hostView = childFm != null ? parentView : dec;
             int w = pv.getWidth();
             int h = pv.getHeight();
-            if (w < 400 || h < 400) return;
-            AmLog.i(TAG, "prewarm: container=" + (pv == dec ? "decor" : "player")
-                    + " " + w + "x" + h);
+            AmLog.i(TAG, "prewarm: container=player root="
+                    + parentView.getClass().getSimpleName() + " " + w + "x" + h);
 
             android.widget.FrameLayout root = new android.widget.FrameLayout(a);
             root.setTag("amland_prewarm");
@@ -4615,18 +4508,41 @@ public class LandscapeCore {
             // 按 alpha 判断要不要叠一层玻璃，这个半透明容器就会被当成图层处理。
             // 改成不透明但整块推到屏幕外：一样能排版、同样看不见，也不会被当成玻璃目标。
             root.setAlpha(1f);
-            root.setTranslationX(w + 8);
+            // 2.0.10：平移量必须按整屏宽，而不是容器自身宽。PlayerMainFragment 根视图只有
+            // 半屏/一栏宽时，w+8 还会落在屏幕内；按 decor 宽度推到右边界外才真正不可见。
+            int decW = dec.getWidth() > 0 ? dec.getWidth()
+                    : a.getResources().getDisplayMetrics().widthPixels;
+            root.setTranslationX(decW + 8f);
+            // 2.0.11：容器所在的 PlayerMainFragment 视图一旦销毁，必须先把 fragment 从 FM 摘掉。
+            // tick 每 1.5s 才跳一次，来不及覆盖"视图销毁→FM 恢复"这种毫秒级路径，所以在这里
+            // 直接监听容器脱离窗口，post 到下一帧再拆（不能在 dispatchDetachedFromWindow 里改 FM）。
+            root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override public void onViewAttachedToWindow(View v) { }
+                @Override public void onViewDetachedFromWindow(final View v) {
+                    if (sPrewarmRootRef == null || sPrewarmRootRef.get() != v) return;
+                    v.post(new Runnable() {
+                        public void run() {
+                            if (sPrewarmRootRef == null || sPrewarmRootRef.get() != v) return;
+                            AmLog.i(TAG, "prewarm: container detached -> drop");
+                            dropPrewarmFragment();
+                            sPrewarmFailed = false;
+                        }
+                    });
+                }
+            });
             root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             root.setId(View.generateViewId());
             pv.addView(root, new android.widget.FrameLayout.LayoutParams(w, h));
-            if (!root.isAttachedToWindow()) {
-                // addView 之后还没 attach，说明这个 pv 是脱窗的（比如旧 fragment 的残留视图）。
-                // 再 commit 就会崩，直接撤掉这次预热。
+            // 2.0.8：addView 之后不仅要求 root 挂窗，还必须能被预热事务真正使用的 FM 宿主的
+            // 查找起点找到（childFM=PlayerMainFragment.view；Activity FM=decor）。否则 commit
+            // 会抛 No view found 并留下 pending add，宁可这次不预热。
+            if (!root.isAttachedToWindow() || hostView.findViewById(root.getId()) != root) {
                 try {
                     pv.removeView(root);
                 } catch (Throwable ignored) {
                 }
-                AmLog.i(TAG, "prewarm: root not attached after addView -> abort");
+                AmLog.i(TAG, "prewarm: root not visible to tx host after addView -> abort host="
+                        + hostView.getClass().getSimpleName() + " attached=" + root.isAttachedToWindow());
                 sPrewarmFailed = true;
                 return;
             }
@@ -4661,8 +4577,7 @@ public class LandscapeCore {
             // 挂在 Activity 的 FM 上，fragment.getParentFragment() 是 null，
             // AM 那条「父播放页 → 队列页」的回调（J(PlayerMainFragment$n)）根本不会触发，
             // 结果就是只有 qxf 门面推过来的历史记录，没有「继续播放」那一段。
-            Object childFm = childFmOf(parent);
-            Object txFm = childFm != null ? childFm : fm;
+            sPrewarmFmRef = new java.lang.ref.WeakReference<Object>(txFm);
             if (childFm != null) AmLog.i(TAG, "prewarm: use childFragmentManager of PlayerMainFragment");
             ensureFmSaveFilter(txFm);
             Object tx = newBackStackRecord(txFm, fragBase);
@@ -4824,15 +4739,17 @@ public class LandscapeCore {
     /** 安全地取 fragment 的 view：有些 0 参返回 View 的方法（requireView）会抛。 */
     private static View fragViewOf(Object frag) {
         if (frag == null) return null;
-        // 0 参返回 View 的方法有好几个（getView 被抹名了，但 fragment 里还有一堆子 view 的
-        // 字段 getter）。之前取第一个，抓到的是 155px 高的 controls 条，误判成「没视图」。
-        // 改成取面积最大的那个 —— 根视图一定是最大的。
+        // 2.0.10：7.1.0 的 androidx.fragment.app.g 仍保留 getView()。优先用它拿真正根视图，
+        // 避免从一堆 0 参 View getter 里误抓 artwork 等子视图；失败再退回面积最大候选。
+        try {
+            Method gv = frag.getClass().getMethod("getView");
+            gv.setAccessible(true);
+            Object v = gv.invoke(frag);
+            if (v instanceof View && ((View) v).getParent() != null) return (View) v;
+        } catch (Throwable ignore) {}
         View best = null;
         long bestArea = -1;
-        for (Method m : allMethods(frag.getClass())) {
-            if (m.getParameterTypes().length != 0) continue;
-            if (Modifier.isStatic(m.getModifiers())) continue;
-            if (!View.class.isAssignableFrom(m.getReturnType())) continue;
+        for (Method m : viewGetterMethods(frag.getClass())) {
             try {
                 m.setAccessible(true);
                 Object v = m.invoke(frag);
@@ -5125,8 +5042,20 @@ public class LandscapeCore {
             clearPrewarmRefs();
             return;
         }
-        Object cfm = childFmOf(parent);
-        boolean inFm = fragInList(cfm == null ? null : findFragmentList(cfm), frag);
+        // 2.0.7：优先用创建预热时记住的真实 txFm（可能不是 Activity FM，而是 PlayerMainFragment
+        // 的 childFM）。之前只从 parent 弱引用反查，parent 被回收/换 Activity 时 cfm 为 null，
+        // 逻辑会误判 frag 不在 FM 里 → 只清引用、留下 orphan fragment，返回键时
+        // performViewCreated 找不到容器 id 0x2 就抛 "No view found ... tag=amland_prewarm"。
+        Object fm = sPrewarmFmRef == null ? null : sPrewarmFmRef.get();
+        if (!fragInList(findFragmentList(fm), frag)) {
+            Object cfm = childFmOf(parent);
+            if (fragInList(findFragmentList(cfm), frag)) fm = cfm;
+        }
+        if (!fragInList(findFragmentList(fm), frag)) {
+            Object own = fmOfFragment(frag);
+            if (fragInList(findFragmentList(own), frag)) fm = own;
+        }
+        boolean inFm = fragInList(findFragmentList(fm), frag);
         View fv = fragViewOf(frag);
         boolean attachedView = fv != null && fv.getParent() != null;
 
@@ -5147,7 +5076,7 @@ public class LandscapeCore {
             return;
         }
         if (retry > 0) {
-            if (!sPrewarmDropIssued) sPrewarmDropIssued = issueRemoveTx(parent, frag);
+            if (!sPrewarmDropIssued) sPrewarmDropIssued = issueRemoveTxFm(fm, frag);
             final android.os.Handler h = new android.os.Handler(Looper.getMainLooper());
             h.postDelayed(new Runnable() {
                 public void run() { dropPrewarmFragment(retry - 1); }
@@ -5159,11 +5088,32 @@ public class LandscapeCore {
         defusePrewarmFragment(frag, fv);
         AmLog.i(TAG, "prewarm: defused (still in fm) frag="
                 + Integer.toHexString(System.identityHashCode(frag)) + " issued=" + sPrewarmDropIssued);
-        sPrewarmFragRef = null;
+        // 2.0.7：保留 fragRef/parent/root/fmRef，后续 onBackPressed/onDestroy 还会再试移除；
+        // 以前这里直接 sPrewarmFragRef=null 会让 orphan fragment 永远留在 FM 里。
         sPrewarmReady = false;
         sPrewarmUsed = false;
         sPrewarmDropIssued = false;
-        // parent / root 引用故意保留：fragment 还在 FM 里，容器拆了会崩。
+    }
+
+    /** 2.0.7：从 fragment 自身字段里反查它所属的 FragmentManager（parent 弱引用失效时用）。 */
+    private static Object fmOfFragment(Object frag) {
+        if (frag == null) return null;
+        try {
+            for (Class<?> k = frag.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+                for (java.lang.reflect.Field f : k.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (!f.getType().getName().startsWith("androidx.fragment.app.")) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(frag);
+                        if (v != null && findFragmentList(v) != null) return v;
+                    } catch (Throwable ignore) {
+                    }
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return null;
     }
 
     private static boolean fragInList(java.util.List<?> list, Object frag) {
@@ -5172,10 +5122,9 @@ public class LandscapeCore {
         return false;
     }
 
-    /** 发一次 OP_REMOVE 事务。优先同步 commitNow（立刻生效），拿不到再异步 commit。 */
-    private static boolean issueRemoveTx(Object parent, Object frag) {
+
+    private static boolean issueRemoveTxFm(Object cfm, Object frag) {
         try {
-            Object cfm = childFmOf(parent);
             if (cfm == null) {
                 AmLog.i(TAG, "prewarm: drop - no childFragmentManager");
                 return false;
@@ -5256,6 +5205,7 @@ public class LandscapeCore {
         sPrewarmClearRef = null;
         sPrewarmFragRef = null;
         sPrewarmParentRef = null;
+        sPrewarmFmRef = null;
         sPrewarmReady = false;
         sPrewarmUsed = false;
         sPrewarmDropIssued = false;
@@ -5275,19 +5225,6 @@ public class LandscapeCore {
         }
     }
 
-    private static ViewGroup findSheetRL(View dec) {
-        View sheet = findByIdName(dec, "player_sheet_container");
-        if (sheet == null || !(sheet instanceof ViewGroup)) return null;
-        ViewGroup sg = (ViewGroup) sheet;
-        for (int i = 0; i < sg.getChildCount(); i++) {
-            View c = sg.getChildAt(i);
-            if (c.getWidth() < 2000 || c.getHeight() < 1000) continue;
-            if (c instanceof android.widget.RelativeLayout) return (ViewGroup) c;
-            if (c instanceof android.widget.FrameLayout
-                    && c.getClass() == android.widget.FrameLayout.class) return (ViewGroup) c;
-        }
-        return null;
-    }
 
     /** tick 里发现「队列面板真的出现了」（AM++ 那颗按钮点下去会走原生，队列列会插进左 host），
      *  就立刻抓走它搬到右列。不依赖我们自己的透明代理有没有吃到那一下。 */
@@ -5704,252 +5641,10 @@ public class LandscapeCore {
         }
     }
 
-    /** 打一行列表状态：行数、适配器、布局管理器、是否被抑制布局、粘性头数量。 */
-    private static void logQueueList(String tag, View panel) {
-        try {
-            View rv = findInside(panel, "queue_main_content");
-            if (rv == null) {
-                AmLog.i(TAG, "queue list[" + tag + "]: no rv");
-                return;
-            }
-            Object ad = XposedHelpers.callMethod(rv, "getAdapter");
-            Object lm = XposedHelpers.callMethod(rv, "getLayoutManager");
-            View sticky = findInside(panel, "sticky_header_container");
-            StringBuilder sb = new StringBuilder("queue list[" + tag + "]: rv=")
-                    .append(rv.getWidth()).append('x').append(rv.getHeight())
-                    .append(" rows=").append(((ViewGroup) rv).getChildCount())
-                    .append(" ad=").append(ad == null ? "null" : ad.getClass().getName())
-                    .append(" lm=").append(lm == null ? "null" : lm.getClass().getName())
-                    .append(" sup=").append(readSuppressed(rv))
-                    .append(" stickyChildren=").append(sticky instanceof ViewGroup
-                    ? ((ViewGroup) sticky).getChildCount() : -1);
-            if (ad != null) {
-                java.lang.reflect.Field[] fs = ad.getClass().getDeclaredFields();
-                for (java.lang.reflect.Field f : fs) {
-                    try {
-                        f.setAccessible(true);
-                        Object o = f.get(ad);
-                        if (o instanceof java.util.Collection) {
-                            sb.append(" ").append(f.getName()).append(".size=")
-                                    .append(((java.util.Collection) o).size());
-                        }
-                    } catch (Throwable t) {
-                    }
-                }
-            }
-            AmLog.i(TAG, sb.toString());
-        } catch (Throwable t) {
-            AmLog.e(TAG, "logQueueList FAILED", t);
-        }
-    }
 
-    private static void dumpDock(final View panel) {
-        if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
-        sHandler.postDelayed(new Runnable() {
-            public void run() {
-                try {
-                    sDumpCount = 0;
-                    AmLog.i(TAG, "=== dock dump start ===");
-                    dumpView(panel, 0);
-                    View host = id(sActivity, "player_fragments_host");
-                    if (host instanceof ViewGroup) {
-                        ViewGroup h = (ViewGroup) host;
-                        for (int i = 0; i < h.getChildCount(); i++) {
-                            View c = h.getChildAt(i);
-                            AmLog.i(TAG, "hostChild[" + i + "] " + c.getClass().getSimpleName()
-                                    + " " + nameOf(c) + " " + c.getWidth() + "x" + c.getHeight());
-                        }
-                    }
-                    View rv = findInside(panel, "queue_main_content");
-                    if (rv != null) {
-                        Object lm = XposedHelpers.callMethod(rv, "getLayoutManager");
-                        Object ad = XposedHelpers.callMethod(rv, "getAdapter");
-                        AmLog.i(TAG, "rv lm=" + (lm == null ? "null" : lm.getClass().getName())
-                                + " adapter=" + (ad == null ? "null" : ad.getClass().getName())
-                                + " children=" + ((ViewGroup) rv).getChildCount());
-                        if (ad != null) {
-                            java.lang.reflect.Method[] ms = ad.getClass().getMethods();
-                            for (java.lang.reflect.Method m : ms) {
-                                if (m.getParameterTypes().length == 0 && m.getReturnType() == Integer.TYPE
-                                        && m.getName().toLowerCase().contains("count")) {
-                                    try {
-                                        AmLog.i(TAG, "adapter." + m.getName() + "=" + m.invoke(ad));
-                                    } catch (Throwable t) {
-                                    }
-                                }
-                            }
-                        }
-                        // 行数为 0 时做非破坏性恢复：解除布局抑制 + 请求重新布局
-                        if (ad != null && ((ViewGroup) rv).getChildCount() == 0) {
-                            try {
-                                java.lang.reflect.Method sup = null;
-                                java.lang.reflect.Method[] rms = rv.getClass().getMethods();
-                                for (java.lang.reflect.Method m : rms) {
-                                    if (m.getName().equals("suppressLayout")
-                                            && m.getParameterTypes().length == 1) {
-                                        sup = m;
-                                        break;
-                                    }
-                                }
-                                if (sup != null) sup.invoke(rv, new Object[]{Boolean.FALSE});
-                                rv.requestLayout();
-                                AmLog.i(TAG, "rv relayout requested, suppressed=" + readSuppressed(rv));
-                            } catch (Throwable t) {
-                                AmLog.e(TAG, "rv relayout FAILED", t);
-                            }
-                        }
-                    }
-                    AmLog.i(TAG, "=== dock dump end ===");
-                } catch (Throwable t) {
-                    AmLog.e(TAG, "dumpDock FAILED", t);
-                }
-            }
-        }, 900L);
-    }
 
-    private static void logQueueDock(final View panel, final View rv) {
-        if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
-        sHandler.postDelayed(new Runnable() {
-            public void run() {
-                try {
-                    View host = id(sActivity, "player_fragments_host");
-                    StringBuilder sb = new StringBuilder("queue dock check:");
-                    sb.append(" host=").append(host == null ? "null" : host.getWidth() + "x" + host.getHeight());
-                    if (panel != null) {
-                        int[] pl = inWin(panel);
-                        sb.append(" | panel=[").append(pl[0]).append(',').append(pl[1]).append("][")
-                                .append(panel.getWidth()).append('x').append(panel.getHeight()).append(']')
-                                .append(" vis=").append(panel.getVisibility())
-                                .append(" a=").append(panel.getAlpha())
-                                .append(" ta=").append(panel.getTransitionAlpha())
-                                .append(" parent=").append(panel.getParent() == null ? "null"
-                                : panel.getParent().getClass().getSimpleName());
-                        Object par = panel.getParent();
-                        if (par instanceof View) {
-                            View pv = (View) par;
-                            sb.append(" parVis=").append(pv.getVisibility())
-                                    .append(" parA=").append(pv.getAlpha());
-                        }
-                    }
-                    if (rv != null) {
-                        int[] rl = inWin(rv);
-                        sb.append(" | rv=[").append(rl[0]).append(',').append(rl[1]).append("][")
-                                .append(rv.getWidth()).append('x').append(rv.getHeight()).append(']')
-                                .append(" a=").append(rv.getAlpha())
-                                .append(" ta=").append(rv.getTransitionAlpha());
-                        if (rv instanceof ViewGroup) {
-                            ViewGroup g = (ViewGroup) rv;
-                            sb.append(" rows=").append(g.getChildCount());
-                            if (g.getChildCount() > 0) {
-                                View r0 = g.getChildAt(0);
-                                sb.append(" row0=").append(r0.getWidth()).append('x').append(r0.getHeight())
-                                        .append("@").append((int) r0.getAlpha());
-                            }
-                        }
-                        try {
-                            Object ad = XposedHelpers.callMethod(rv, "getAdapter");
-                            if (ad != null) sb.append(" items=").append(XposedHelpers.callMethod(ad, "getItemCount"));
-                        } catch (Throwable t) {
-                        }
-                        Object par = rv.getParent();
-                        if (par instanceof View) {
-                            View pv = (View) par;
-                            int[] gl = inWin(pv);
-                            sb.append(" | holder=").append(pv.getClass().getSimpleName())
-                                    .append("[").append(pv.getWidth()).append('x').append(pv.getHeight()).append(']')
-                                    .append(" a=").append(pv.getAlpha())
-                                    .append(" layer=").append(pv.getLayerType())
-                                    .append(" padB=").append(pv.getPaddingBottom())
-                                    .append(" clipPad=").append(pv instanceof ViewGroup
-                                    ? ((ViewGroup) pv).getClipToPadding() : false);
-                            java.lang.reflect.Field[] fs = pv.getClass().getDeclaredFields();
-                            int paintCount = 0;
-                            for (java.lang.reflect.Field f : fs) {
-                                if (f.getType() == android.graphics.Paint.class) {
-                                    paintCount++;
-                                    try {
-                                        f.setAccessible(true);
-                                        Object o = f.get(pv);
-                                        if (o instanceof android.graphics.Paint) {
-                                            sb.append(" paint[").append(f.getName()).append("].a=")
-                                                    .append(((android.graphics.Paint) o).getAlpha());
-                                        }
-                                    } catch (Throwable t) {
-                                    }
-                                }
-                            }
-                            sb.append(" paints=").append(paintCount);
-                            ViewGroup.LayoutParams plp = pv.getLayoutParams();
-                            sb.append(" holderLp=").append(plp.width).append('x').append(plp.height);
-                        }
-                    }
-                    View lyrics = id(sActivity, "lyrics_main_content");
-                    if (lyrics != null) {
-                        StringBuilder chain = new StringBuilder();
-                        View v = lyrics;
-                        for (int k = 0; k < 8 && v != null; k++) {
-                            chain.append(k == 0 ? "" : "<-").append(v.getClass().getSimpleName());
-                            sb.append("");
-                            ViewParent p = v.getParent();
-                            if (!(p instanceof View)) break;
-                            v = (View) p;
-                        }
-                        sb.append(" | lyricsVis=").append(lyrics.getVisibility())
-                                .append(" chain=").append(chain);
-                    }
-                    AmLog.i(TAG, sb.toString());
-                } catch (Throwable t) {
-                    AmLog.e(TAG, "logQueueDock FAILED", t);
-                }
-            }
-        }, 500L);
-    }
 
-    private static void logArt(Activity a, String tag) {
-        try {
-            View ac = id(a, "artwork_container");
-            View ai = id(a, "artwork_image");
-            View fpi = id(a, "fullplayerSongImage");
-            android.graphics.drawable.Drawable d = null;
-            if (ai instanceof android.widget.ImageView) d = ((android.widget.ImageView) ai).getDrawable();
-            AmLog.i(TAG, "art[" + tag + "] ac vis=" + (ac == null ? -1 : ac.getVisibility())
-                    + " a=" + (ac == null ? -1 : ac.getAlpha())
-                    + " ta=" + (ac == null ? -1 : ac.getTransitionAlpha())
-                    + " ai vis=" + (ai == null ? -1 : ai.getVisibility())
-                    + " a=" + (ai == null ? -1 : ai.getAlpha())
-                    + " ta=" + (ai == null ? -1 : ai.getTransitionAlpha())
-                    + " drawable=" + (d == null ? "null" : d.getClass().getSimpleName()
-                    + " " + d.getIntrinsicWidth() + "x" + d.getIntrinsicHeight())
-                    + " fpi vis=" + (fpi == null ? -1 : fpi.getVisibility())
-                    + " a=" + (fpi == null ? -1 : fpi.getAlpha()));
-        } catch (Throwable t) {
-            AmLog.e(TAG, "logArt FAILED", t);
-        }
-    }
 
-    /** 队列态 AM 会把封面做“共享元素”转场搬去队列顶部的小图里，
-     *  这里每 tick 拉回 1:1（含 transitionAlpha，共享元素用的是它）。 */
-    private static void resetArtwork(Activity a, String name) {
-        try {
-            View v = id(a, name);
-            if (v == null) return;
-            if (v.getVisibility() != View.VISIBLE) v.setVisibility(View.VISIBLE);
-            if (v.getAlpha() < 1f) v.setAlpha(1f);
-            if (v.getTransitionAlpha() < 1f) v.setTransitionAlpha(1f);
-            if (v.getScaleX() < 0.99f) v.setScaleX(1f);
-            if (v.getScaleY() < 0.99f) v.setScaleY(1f);
-            if (v.getClipBounds() != null) v.setClipBounds(null);
-            if (v instanceof android.view.ViewGroup) {
-                ViewGroup g = (ViewGroup) v;
-                if (g.getChildCount() > 0) {
-                    View c0 = g.getChildAt(0);
-                    if (c0.getAlpha() < 1f) c0.setAlpha(1f);
-                    if (c0.getTransitionAlpha() < 1f) c0.setTransitionAlpha(1f);
-                }
-            }
-        } catch (Throwable t) {
-        }
-    }
 
     private static View findInside(View root, String name) {
         if (root == null) return null;
@@ -5963,15 +5658,6 @@ public class LandscapeCore {
         return null;
     }
 
-    private static View findRv(Activity a) {
-        View panel = sQPanelRef == null ? null : sQPanelRef.get();
-        if (panel == null) {
-            View host = id(a, "player_fragments_host");
-            if (!(host instanceof ViewGroup)) return null;
-            panel = childContaining((ViewGroup) host, "queue_main_content");
-        }
-        return findInside(panel, "queue_main_content");
-    }
 
     /** 关掉队列 / 退出播放页时把面板、隐藏部件、歌词列、左栏全部还原。 */
     private static void restoreQueuePanel() {
@@ -6307,10 +5993,6 @@ public class LandscapeCore {
                 "QUEUE".equals(paneName) ? Boolean.FALSE : Boolean.TRUE);
     }
 
-    /** 只切 pane，不动用户当前歌词展开状态。 */
-    private static boolean amppSelectPaneKeepLyrics(String paneName) {
-        return amppSelectPane(paneName, null);
-    }
 
     /** lyricsExpanded 传 null 表示保留当前值；传 false/true 才强制改。 */
     private static boolean amppSelectPane(String paneName, Boolean lyricsExpanded) {
@@ -6572,20 +6254,6 @@ public class LandscapeCore {
         return null;
     }
 
-    private static String listenerName(View v) {
-        try {
-            java.lang.reflect.Field f = View.class.getDeclaredField("mListenerInfo");
-            f.setAccessible(true);
-            Object li = f.get(v);
-            if (li == null) return "null";
-            java.lang.reflect.Field g = li.getClass().getDeclaredField("mOnClickListener");
-            g.setAccessible(true);
-            Object o = g.get(li);
-            return o == null ? "null" : o.getClass().getName();
-        } catch (Throwable t) {
-            return "err";
-        }
-    }
 
     private static View findByIdName(View v, String name) {
         if (v == null) return null;
@@ -6632,25 +6300,6 @@ public class LandscapeCore {
         }
     }
 
-    /** 原生队列里有两个同 id 的 clear_button（历史记录 / 播放队列 section）。
-     *  findByIdName 会跳过预热子树，而 header_history_container 又被我们 GONE 掉；
-     *  所以按“当前真的可见”优先找，找不到再退回第一个。 */
-    private static View findNativeClear(Activity a) {
-        View dec = a == null ? null : a.getWindow().getDecorView();
-        if (dec == null) return null;
-        java.util.List<View> all = new java.util.ArrayList<View>();
-        collectRaw(dec, "clear_button", all);
-        View first = null;
-        for (View v : all) {
-            boolean shown = v.isShown();
-            AmLog.i(TAG, "ipq: clear candidate " + v.getClass().getSimpleName()
-                    + " shown=" + shown + " enabled=" + v.isEnabled()
-                    + " vis=" + v.getVisibility());
-            if (first == null) first = v;
-            if (shown) return v;
-        }
-        return first;
-    }
 
     /** 自定义“清除”只对齐 AM 原生“历史记录”的清除，不动播放队列。
      *  AM 的历史清除在历史为空时本来就不弹确认框，这是预期行为。 */
@@ -6717,49 +6366,6 @@ public class LandscapeCore {
         return null;
     }
 
-    /** 清除按钮走服务里的本地队列管理器，绕开 MediaSession 自定义 action。
-     *  旧方案 H0(0) 在 controller 未连接时 q0 返回 -100，日志却看不出没生效。
-     *  MediaPlaybackService 与 UI 同进程，可以从 ActivityThread.mServices 里拿实例。 */
-    private static boolean clearQueueViaService(Activity a) {
-        try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread", false, a.getClassLoader());
-            Object at = atCls.getMethod("currentActivityThread").invoke(null);
-            Object services = XposedHelpers.getObjectField(at, "mServices");
-            Iterable<?> it = null;
-            if (services instanceof java.util.Map) {
-                it = ((java.util.Map<?, ?>) services).values();
-            } else if (services instanceof Iterable) {
-                it = (Iterable<?>) services;
-            }
-            if (it == null) {
-                AmLog.i(TAG, "ipq: clear service map=" + services);
-                return false;
-            }
-            for (Object svc : it) {
-                if (svc == null) continue;
-                String cn = svc.getClass().getName();
-                if (!cn.endsWith("MediaPlaybackService")) continue;
-                AmLog.i(TAG, "ipq: clear found " + cn);
-                Object mgr = XposedHelpers.getObjectField(svc, "Q");
-                if (mgr == null) continue;
-                Object y9 = XposedHelpers.getObjectField(mgr, "i");
-                if (y9 != null) {
-                    XposedHelpers.callMethod(y9, "clearQueueSection");
-                    AmLog.i(TAG, "ipq: clear via Y9.f");
-                    return true;
-                }
-                Object ctrl = XposedHelpers.getObjectField(mgr, "h");
-                if (ctrl != null) {
-                    XposedHelpers.callMethod(ctrl, "clearQueueSection");
-                    AmLog.i(TAG, "ipq: clear via controller");
-                    return true;
-                }
-            }
-        } catch (Throwable t) {
-            AmLog.i(TAG, "ipq: clear service failed " + t);
-        }
-        return false;
-    }
 
     private static void ensureDebugReceiver() {
         Context ctx = sAppCtx;
@@ -6786,18 +6392,6 @@ public class LandscapeCore {
         }
     }
 
-    private static void autoDumpQueue(Activity a) {
-        try {
-            if (SystemClock.uptimeMillis() - sQueueDumpAtMs < 3000) return;
-            View root = a.getWindow().getDecorView();
-            if (root == null) return;
-            if (findText(root, "队列", 0)) {
-                sQueueDumpAtMs = SystemClock.uptimeMillis();
-                dumpDecor("queue-detected");
-            }
-        } catch (Throwable t) {
-        }
-    }
 
     private static boolean findText(View v, String target, int depth) {
         if (v == null || depth > 40) return false;
@@ -7027,28 +6621,6 @@ public class LandscapeCore {
         }
     }
 
-    private static void ipqIsolateLiveArt(View dec) {
-        try {
-            View host = findByIdName(dec, "player_fragments_host");
-            View art = findByIdName(dec, "artwork_container");
-            if (host == null || art == null) return;
-            if (sIpqIsoVis == null) sIpqIsoVis = new java.util.HashMap<View, Integer>();
-            java.util.List<View> path = new java.util.ArrayList<View>();
-            View v = art;
-            while (v != null) {
-                path.add(v);
-                if (v == host) break;
-                android.view.ViewParent p = v.getParent();
-                v = p instanceof View ? (View) p : null;
-            }
-            if (v != host) return;
-            if (!(host instanceof ViewGroup)) return;
-            java.util.Collections.reverse(path);
-            ipqHideOutsidePath((ViewGroup) host, path, sIpqIsoVis);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq isolate live art FAILED", t);
-        }
-    }
 
     private static void ipqRestoreLiveArt() {
         if (sIpqIsoVis == null) return;
@@ -7166,6 +6738,7 @@ public class LandscapeCore {
         sPrewarmBuiltAt = 0L;
         sIpqPrewarmUsed = false;
         if (sPrewarmFragRef != null) sPrewarmFragRef.clear();
+        if (sPrewarmFmRef != null) sPrewarmFmRef.clear();
     }
 
     /** 1.6.54：我们造的预热 fragment 绝不能进 FragmentManager 的保存态。
@@ -7223,17 +6796,22 @@ public class LandscapeCore {
         return removed;
     }
 
-    private static boolean sFmSaveFilterOn = false;
+    private static final java.util.HashSet<String> sFmSaveFilterHooks = new java.util.HashSet<String>();
 
     private static void ensureFmSaveFilter(Object fm) {
-        if (sFmSaveFilterOn || fm == null) return;
-        sFmSaveFilterOn = true;
+        if (fm == null) return;
         int n = 0;
         try {
             for (final Method m : allMethods(fm.getClass())) {
                 if (m.getParameterTypes().length != 0) continue;
                 if (Modifier.isStatic(m.getModifiers())) continue;
                 if (!android.os.Parcelable.class.isAssignableFrom(m.getReturnType())) continue;
+                // 2.0.7：按「FM 类 + 方法签名」分别记录，不能再用一个全局布尔只挂第一个 FM。
+                // 预热用的是 PlayerMainFragment 的 childFM，类可能和 Activity FM 不同，
+                // 只挂 Activity FM 会导致 childFM 保存态里的 amland_prewarm 没被剔除。
+                String key = fm.getClass().getName() + "#" + m.getName()
+                        + java.util.Arrays.toString(m.getParameterTypes());
+                if (!sFmSaveFilterHooks.add(key)) continue;
                 try {
                     XposedBridge.hookMethod(m, new XC_MethodHook() {
                         protected void afterHookedMethod(MethodHookParam p) {
@@ -7253,7 +6831,7 @@ public class LandscapeCore {
             }
         } catch (Throwable ignore) {
         }
-        AmLog.i(TAG, "fm save filter installed hooks=" + n + " fm=" + fm.getClass().getName());
+        if (n > 0) AmLog.i(TAG, "fm save filter installed hooks=" + n + " fm=" + fm.getClass().getName());
     }
 
     /** 预热列表还没出来：面板已经开着，AM 左栏保持活着，轮询到列表再挂。 */
@@ -7393,63 +6971,6 @@ public class LandscapeCore {
     private static int sIpqHostW0 = -1;
     private static boolean sIpqPcSqueezed;
 
-    /** 队列面板是覆盖在整屏上的：不把左栏压到面板左边，封面、进度条、右侧按钮都会被面板切掉。
-     *  这里只改 player_container 的宽度，让 AM 自己的 ConstraintLayout 把内容重新居中到左半屏；
-     *  不 translate 整页，关闭时宽度还原。 */
-    private static void squeezePlayerForQueue(View dec, int left) {
-        try {
-            // 注意：bottom_navigation.xml 里也有一个 player_container，findByIdName 先撞到的
-            // 往往是底部 mini player 容器，改它宽度对播放页没有任何影响。
-            // 这里必须取 music_player 的根 ConstraintLayout：artwork_container 的直接父 View。
-            // artwork_container 在 cover_expression_holder / profile_preference 里也有同名 id，
-            // 直接按 id 找还是会找错。fullplayerSongImage 只在 music_player.xml 出现一次，
-            // 从它往上走到 id=player_container 的 ConstraintLayout，才是播放页真正的根。
-            View card = findByIdName(dec, "fullplayerSongImage");
-            View pc = null;
-            if (card != null) {
-                View p = card;
-                for (int i = 0; i < 4; i++) {
-                    if (!(p.getParent() instanceof View)) break;
-                    p = (View) p.getParent();
-                    if ("player_container".equals(idName(p))) { pc = p; break; }
-                }
-            }
-            if (pc == null) pc = findByIdName(dec, "player_container");
-            if (pc == null || left <= 0) return;
-            View host = findByIdName(dec, "player_fragments_host");
-            if (!sIpqPcSqueezed) {
-                sIpqPcRef = new java.lang.ref.WeakReference<View>(pc);
-                sIpqPcW0 = pc.getLayoutParams() == null
-                        ? pc.getWidth() : pc.getLayoutParams().width;
-                if (host != null) {
-                    sIpqHostWRef = new java.lang.ref.WeakReference<View>(host);
-                    sIpqHostW0 = host.getLayoutParams() == null
-                            ? host.getWidth() : host.getLayoutParams().width;
-                }
-                sIpqPcSqueezed = true;
-            }
-            // FragmentContainerView 可能把子 view 强制按自己的宽度测量，只改 player_container
-            // 不一定生效；连 host 一起收窄，让 AM 自己重新走一遍 measure/layout。
-            View host2 = sIpqHostWRef == null ? host : sIpqHostWRef.get();
-            if (host2 != null) {
-                android.view.ViewGroup.LayoutParams hlp = host2.getLayoutParams();
-                if (hlp != null && hlp.width != left) {
-                    hlp.width = left;
-                    host2.setLayoutParams(hlp);
-                    host2.requestLayout();
-                }
-            }
-            android.view.ViewGroup.LayoutParams lp = pc.getLayoutParams();
-            if (lp != null && lp.width != left) {
-                lp.width = left;
-                pc.setLayoutParams(lp);
-                pc.requestLayout();
-                AmLog.i(TAG, "ipq: left pane squeezed to " + left + " (was " + sIpqPcW0 + ")");
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq squeeze left FAILED", t);
-        }
-    }
 
     private static void restorePlayerWidth(View dec) {
         if (!sIpqPcSqueezed) return;
@@ -7821,38 +7342,6 @@ public class LandscapeCore {
         v.invalidate();
     }
 
-    /** 一次性把 host 子层和封面的祖先链打出来，定位到底是谁盖住了封面。 */
-    private static void ipqDumpTree(View dec) {
-        try {
-            View host = findByIdName(dec, "player_fragments_host");
-            if (host instanceof ViewGroup) {
-                ViewGroup hg = (ViewGroup) host;
-                for (int i = 0; i < hg.getChildCount(); i++) {
-                    View c = hg.getChildAt(i);
-                    AmLog.i(TAG, "dump host[" + i + "] " + c.getClass().getSimpleName()
-                            + " " + c.getWidth() + "x" + c.getHeight()
-                            + " vis=" + c.getVisibility() + " a=" + c.getAlpha()
-                            + " hasArt=" + (findByIdName(c, "fullplayerSongImage") != null)
-                            + " hasRv=" + (findByIdName(c, "queue_main_content") != null));
-                }
-            }
-            View img = findByIdName(dec, "fullplayerSongImage");
-            View p = img;
-            for (int i = 0; i < 14 && p != null; i++) {
-                int[] wl = inWin(p);
-                AmLog.i(TAG, "dump img anc[" + i + "] " + p.getClass().getSimpleName()
-                        + " id=" + idName(p) + " " + p.getWidth() + "x" + p.getHeight()
-                        + " @" + wl[0] + "," + wl[1]
-                        + " vis=" + p.getVisibility() + " a=" + p.getAlpha()
-                        + " ta=" + p.getTransitionAlpha()
-                        + " tx=" + p.getTranslationX() + " ty=" + p.getTranslationY()
-                        + " sx=" + p.getScaleX() + " sy=" + p.getScaleY());
-                p = p.getParent() instanceof View ? (View) p.getParent() : null;
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "ipq dump FAILED", t);
-        }
-    }
 
     private static void ipqHideQueueFragment(Activity a) {
         if (a == null) return;
@@ -8165,50 +7654,6 @@ public class LandscapeCore {
     /** 列表已在我们侧栏里，排队把 AM 切回 SONG（只排一次）。 */
     
 
-    /** 抓队列失败时把 fragment / host 结构打出来，定位是 AM 没造队列页还是我们找错位置。 */
-    private static void logQueueDiag(Activity act, View dec) {
-        try {
-            View host = findByIdName(dec, "player_fragments_host");
-            if (host instanceof ViewGroup) {
-                ViewGroup g = (ViewGroup) host;
-                StringBuilder sb = new StringBuilder("diag host n=" + g.getChildCount());
-                for (int i = 0; i < g.getChildCount() && i < 4; i++) {
-                    View c = g.getChildAt(i);
-                    sb.append(" [").append(c.getClass().getSimpleName())
-                            .append(" id=").append(idName(c))
-                            .append(" ").append(c.getWidth()).append("x").append(c.getHeight())
-                            .append(" vis=").append(c.getVisibility()).append("]");
-                }
-                AmLog.i(TAG, sb.toString());
-            } else {
-                AmLog.i(TAG, "diag host=null");
-            }
-            Object fm = act.getClass().getMethod("getSupportFragmentManager").invoke(act);
-            if (fm != null) {
-                Object list = fm.getClass().getMethod("getFragments").invoke(fm);
-                if (list instanceof java.util.List) {
-                    java.util.List<?> l = (java.util.List<?>) list;
-                    StringBuilder sb = new StringBuilder("diag frags=" + l.size());
-                    for (int i = 0; i < l.size() && i < 6; i++) {
-                        Object fr = l.get(i);
-                        if (fr == null) continue;
-                        View fv = null;
-                        try {
-                            fv = (View) fr.getClass().getMethod("getView").invoke(fr);
-                        } catch (Throwable ignore) {}
-                        sb.append(" [").append(fr.getClass().getSimpleName())
-                                .append(" id=").append(fv == null ? "-" : idName(fv))
-                                .append(" vis=").append(fv == null ? "-" : String.valueOf(fv.getVisibility()))
-                                .append(" ").append(fv == null ? "-" : (fv.getWidth() + "x" + fv.getHeight()))
-                                .append("]");
-                    }
-                    AmLog.i(TAG, sb.toString());
-                }
-            }
-        } catch (Throwable t) {
-            AmLog.e(TAG, "diag FAILED", t);
-        }
-    }
 
     /** 1.6.40：面板内容退化时，把当前预热实例整个换掉再挂一次。 */
     private static void ipqRebuildQueue(final Activity act, final View dec) {
@@ -8841,142 +8286,10 @@ public class LandscapeCore {
         return null;
     }
 
-    /** AM++ 切歌词布局是瞬时的；在它真正画出来之前，把播放页容器按旧封面位置反向钉住，
-     *  再和面板一起做 280ms 线性位移，观感才和原生歌词展开/收起一致。 */
-    private static void ipqShiftPane(final View dec, final int token,
-                                     final int fromCenter, final boolean opening) {
-        if (dec == null || fromCenter <= 0) return;
-        final long until = android.os.SystemClock.uptimeMillis() + 340L;
-        sIpqReturnAnimUntil = until;
-        final android.view.ViewTreeObserver vto = dec.getViewTreeObserver();
-        if (vto == null || !vto.isAlive()) {
-            ipqShiftPaneNow(dec, fromCenter, opening);
-            return;
-        }
-        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
-            public boolean onPreDraw() {
-                try {
-                    if (vto.isAlive()) vto.removeOnPreDrawListener(this);
-                } catch (Throwable ignore) {}
-                ipqShiftPaneNow(dec, fromCenter, opening);
-                return true;
-            }
-        });
-    }
 
-    private static void ipqShiftPaneNow(final View dec, final int fromCenter,
-                                        final boolean opening) {
-        if (dec == null) return;
-        View mover = ipqFindPlayerMover(dec);
-        if (mover == null) return;
-        int toCenter = ipqCoverCenter(dec);
-        if (toCenter <= 0) return;
-        float want = mover.getTranslationX() + (fromCenter - toCenter);
-        if (Math.abs(want) < dp(6)) {
-            AmLog.i(TAG, "ipq: pane shift negligible from=" + fromCenter + " to=" + toCenter);
-            return;
-        }
-        mover.animate().cancel();
-        mover.setTranslationX(want);
-        final long until = sIpqReturnAnimUntil;
-        mover.animate().translationX(0f).setDuration(280L)
-                .setInterpolator(new android.view.animation.LinearInterpolator())
-                .withEndAction(new Runnable() {
-                    public void run() {
-                        mover.setTranslationX(0f);
-                        if (sIpqReturnAnimUntil == until) sIpqReturnAnimUntil = 0L;
-                    }
-                }).start();
-        AmLog.i(TAG, "ipq: pane shift " + (opening ? "open" : "close")
-                + " tx=" + want + " -> 0 from=" + fromCenter + " to=" + toCenter
-                + " mover=" + mover.getClass().getSimpleName() + " id=" + idName(mover));
-    }
 
-    /** 收起时 AM++ 会立刻把半屏布局切成整屏。先给播放页容器一个「负位移」抵消这次布局跳变，
-     *  让它看起来还停在半屏；再和面板一起 280ms 线性推回 0。 */
-    private static void ipqCloseShift(final View dec, final int fromCenter, final int fullCenter) {
-        if (dec == null || fromCenter <= 0 || fullCenter <= 0) {
-            amppSetLyricsExpanded(false);
-            return;
-        }
-        View mover = ipqFindPlayerMover(dec);
-        if (mover == null) {
-            AmLog.i(TAG, "ipq: close shift no mover, collapse directly");
-            amppSetLyricsExpanded(false);
-            return;
-        }
-        float offset = fromCenter - fullCenter;   // 负值：先把视觉位置钉在左边
-        long until = android.os.SystemClock.uptimeMillis() + 340L;
-        sIpqReturnAnimUntil = until;
-        mover.animate().cancel();
-        mover.setTranslationX(offset);
-        amppSetLyricsExpanded(false);
-        final View m = mover;
-        final long guard = until;
-        m.animate().translationX(0f).setDuration(280L)
-                .setInterpolator(new android.view.animation.LinearInterpolator())
-                .withEndAction(new Runnable() {
-                    public void run() {
-                        m.setTranslationX(0f);
-                        if (sIpqReturnAnimUntil == guard) sIpqReturnAnimUntil = 0L;
-                    }
-                }).start();
-        AmLog.i(TAG, "ipq: close shift " + offset + " -> 0 from=" + fromCenter
-                + " full=" + fullCenter + " mover=" + mover.getClass().getSimpleName()
-                + " id=" + idName(mover));
-    }
 
-    /** 收起歌词会让左栏从半屏布局瞬移回整屏。先在下一帧把视觉位置补回半屏，
-     *  再用 650ms 线性位移归零；比 AM++ 直接切布局慢，和面板收起的观感接上。 */
-    private static void ipqAnimateReturn(final View dec, final View mover,
-                                         final int fromCenter, final int token) {
-        if (dec == null || mover == null || fromCenter <= 0) return;
-        final long until = android.os.SystemClock.uptimeMillis() + 720L;
-        sIpqReturnAnimUntil = until;
-        final android.view.ViewTreeObserver vto = dec.getViewTreeObserver();
-        if (vto == null || !vto.isAlive()) {
-            ipqReturnNow(dec, mover, fromCenter, token);
-            return;
-        }
-        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
-            public boolean onPreDraw() {
-                try {
-                    if (vto.isAlive()) vto.removeOnPreDrawListener(this);
-                } catch (Throwable ignore) {}
-                ipqReturnNow(dec, mover, fromCenter, token);
-                return true;
-            }
-        });
-    }
 
-    private static void ipqReturnNow(final View dec, final View mover,
-                                     final int fromCenter, final int token) {
-        if (dec == null || mover == null) return;
-        if (sIpqOn || sIpqOpenToken != token) return;
-        int toCenter = ipqCoverCenter(dec);
-        if (toCenter <= 0) return;
-        float tx = mover.getTranslationX();
-        float want = tx + (fromCenter - toCenter);
-        if (Math.abs(want) < dp(18)) {
-            mover.setTranslationX(0f);
-            sIpqReturnAnimUntil = 0L;
-            AmLog.i(TAG, "ipq: return already home");
-            return;
-        }
-        mover.animate().cancel();
-        mover.setTranslationX(want);
-        final long until = sIpqReturnAnimUntil;
-        mover.animate().translationX(0f).setDuration(650L)
-                .setInterpolator(new android.view.animation.LinearInterpolator())
-                .withEndAction(new Runnable() {
-                    public void run() {
-                        mover.setTranslationX(0f);
-                        if (sIpqReturnAnimUntil == until) sIpqReturnAnimUntil = 0L;
-                    }
-                }).start();
-        AmLog.i(TAG, "ipq: return animate tx=" + want + " -> 0 from="
-                + fromCenter + " to=" + toCenter);
-    }
 
 
     /**
@@ -9306,6 +8619,14 @@ public class LandscapeCore {
     private static int sSpacingSig;
     private static long sLastQueueStyleAtMs;
     private static float sLastBottomShift = Float.MIN_VALUE;
+    private static float sLastGeomControl = Float.MIN_VALUE;
+    private static float sLastGeomRow = Float.MIN_VALUE;
+    private static float sLastGeomVolume = Float.MIN_VALUE;
+    private static boolean sGeomMissLogged = false;
+    private static java.lang.ref.WeakReference<View> sAppliedHostRef;
+    private static java.lang.ref.WeakReference<View> sAppliedVolumeRef;
+    private static float sAppliedControlDy = Float.MIN_VALUE;
+    private static float sAppliedVolumeDy = Float.MIN_VALUE;
     private static java.lang.ref.WeakReference<View> sRightQueueRef;
 
     private static void logCfgOnce(Activity activity) {
@@ -9426,10 +8747,27 @@ public class LandscapeCore {
         if (!tickNeedsHeavyWork(activity, nowMs)) {
             return;
         }
+        boolean playerPage = hasActivePlayerPage(activity);
+        if (playerPage != sLastPlayerPageActive) {
+            sLastPlayerPageActive = playerPage;
+            AmLog.i(TAG, "tick: activePlayerPage=" + playerPage);
+            // 2.0.11：离开播放页必须立刻拆掉预热。2.0.8 把预热容器挂在 PlayerMainFragment 的
+            // 视图里（为了不挂 DecorView），进设置页时这个视图被销毁、容器跟着消失，但 fragment
+            // 还留在 childFM；FM 之后执行 pending add / 返回键恢复时按 id 找不到容器，直接
+            // "No view found for id 0x8 ... tag=amland_prewarm" 崩溃（21:58:06 / 21:58:23 两连崩）。
+            if (!playerPage && (sPrewarmReady || sPrewarmRootRef != null
+                    || sPrewarmFragRef != null || sPrewarmRvRef != null)) {
+                AmLog.i(TAG, "prewarm: left player page -> drop");
+                dropPrewarmFragment();
+                sPrewarmFailed = false;
+            }
+        }
         boolean menuNow = menuOpenNow();
         if (!menuNow) {
-            watchFragments(activity);
-            maybeRefreshFrosted(activity);
+            if (playerPage) {
+                watchFragments(activity);
+                maybeRefreshFrosted(activity);
+            }
         } else {
             ensureRowClick();
         }
@@ -9459,7 +8797,7 @@ public class LandscapeCore {
             }
             return;
         }
-        if (!settling && !menuNow && mode() && readState == SHEET_EXPANDED
+        if (playerPage && !settling && !menuNow && mode() && readState == SHEET_EXPANDED
                 && nowMs - sArtPatrolAt > 900) {
             sArtPatrolAt = nowMs;
             ipqPatrolArtwork(activity);
@@ -9467,7 +8805,7 @@ public class LandscapeCore {
         // 1.6.47：面板没开的时候，横屏里右栏露出 AM 原生队列是"pane 残留"。
         // 触发路径很固定：切后台 -> 我们按裸退流程转竖屏 -> 再转回横屏，AM 把上次的 QUEUE 选择恢复了。
         // 这里做一次有节制的纠正：1.2s 一次，最多 4 次，回到 SONG 就清零。
-        if (!settling && mode() && sWant && !sIpqOn && isPlayerState(readState)) {
+        if (playerPage && !settling && mode() && sWant && !sIpqOn && isPlayerState(readState)) {
             if (nowMs - sPaneGuardAt > 1200L) {
                 sPaneGuardAt = nowMs;
                 String pane = null;
@@ -9488,7 +8826,7 @@ public class LandscapeCore {
             }
         }
         if (sHoldUntilMs > nowMs && mode() && sWant) {
-            if (!menuNow && isPlayerState(readState)) {
+            if (playerPage && !menuNow && isPlayerState(readState)) {
                 uiTweak(activity);
                 queueTweak(activity);
             }
@@ -9500,7 +8838,7 @@ public class LandscapeCore {
         }
         if (sGrace) {
             long graceAge = SystemClock.uptimeMillis() - sGraceAtMs;
-            if (isPlayerState(readState)) {
+            if (isPlayerState(readState) && playerPage) {
                 sGrace = false;
                 sOutStreak = 0;
                 AmLog.i(TAG, "resume -> still in player, keep landscape");
@@ -9523,7 +8861,7 @@ public class LandscapeCore {
             sGrace = false;
             AmLog.i(TAG, "resume -> no player page (state=" + readState + ")");
         }
-        if (isPlayerState(readState)) {
+        if (isPlayerState(readState) && playerPage) {
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
             if (!sFrameWatching) startFrameWatch();
@@ -9552,7 +8890,7 @@ public class LandscapeCore {
         // 结果用户点三点菜单的瞬间整屏带菜单一起翻成横屏，观感像 bug。
         // 现在改由本函数在 tick 里拿到 Activity（ActivityThread）后自己转，
         // 万一菜单先出现，就等菜单关掉再转。
-        if (isPlayerState(readState) && mode && sArmed && !menuOpenNow()) {
+        if (playerPage && isPlayerState(readState) && mode && sArmed && !menuOpenNow()) {
             sOutStreak = 0;
             if (!sWant) {
                 AmLog.i(TAG, "enter player -> landscape");
@@ -9710,93 +9048,11 @@ public class LandscapeCore {
         scheduleLeave(st);
     }
 
-    /** 1.2.23：旋转前把旧播放页截图铺满当前窗口，盖住三点菜单和旧背景。
-     *  只画播放页宿主，不抓 sheet；等一帧让系统拿到干净 snapshot 后再转方向。 */
-    private static boolean showOldFrameFreeze(Activity a) {
-        android.graphics.Bitmap bmp = sRotationSnapshot;
-        if (bmp == null || bmp.isRecycled() || a == null) return false;
-        try {
-            View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
-            if (!(decor instanceof ViewGroup)) return false;
-            android.widget.FrameLayout ov = new android.widget.FrameLayout(a);
-            ov.setBackgroundColor(0xFF000000);
-            ov.setClickable(false);
-            ov.setFocusable(false);
-            android.widget.ImageView iv = new android.widget.ImageView(a);
-            iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-            iv.setImageBitmap(bmp);
-            iv.setClickable(false);
-            ov.addView(iv, new android.widget.FrameLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            ((ViewGroup) decor).addView(ov, new android.widget.FrameLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            sOldFreezeRef = new java.lang.ref.WeakReference<View>(ov);
-            ov.postDelayed(new Runnable() {
-                public void run() {
-                    try {
-                        ViewParent p = ov.getParent();
-                        if (p instanceof ViewGroup) ((ViewGroup) p).removeView(ov);
-                    } catch (Throwable ignored) {}
-                }
-            }, 2200L);
-            AmLog.i(TAG, "old frame freeze " + bmp.getWidth() + "x" + bmp.getHeight());
-            return true;
-        } catch (Throwable t) {
-            AmLog.e(TAG, "old frame freeze FAILED", t);
-            return false;
-        }
-    }
 
-    /** 1.2.9：旋转前把旧窗口画到一张半分辨率位图，供新 Activity 首帧遮灰。 */
-    private static void captureRotationSnapshot(final Activity a) {
-        if (a == null) return;
-        View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
-        if (decor == null) return;
-        // 只画播放页宿主，不要把三点菜单/底部 sheet 一起抓进快照；菜单会是一个明显的鬼影。
-        View source = findByIdName(decor, "player_fragments_host");
-        if (source == null || source.getWidth() <= 1 || source.getHeight() <= 1
-                || source.getVisibility() != View.VISIBLE) {
-            source = decor;
-        }
-        int w = source.getWidth();
-        int h = source.getHeight();
-        if (w <= 0 || h <= 0) {
-            w = a.getResources().getDisplayMetrics().widthPixels;
-            h = a.getResources().getDisplayMetrics().heightPixels;
-            source = decor;
-        }
-        if (w <= 1 || h <= 1) return;
-        int bw = Math.max(1, w / 2);
-        int bh = Math.max(1, h / 2);
-        try {
-            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
-                    bw, bh, android.graphics.Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
-            canvas.scale(bw / (float) w, bh / (float) h);
-            source.draw(canvas);
-            // 如果上一轮的遮罩还挂在某个旧窗口上，先摘掉再回收旧 bitmap，避免它继续画已回收的位图。
-            View oldOverlay = sRotationOverlayRef.get();
-            if (oldOverlay != null && oldOverlay.getParent() instanceof ViewGroup) {
-                ((ViewGroup) oldOverlay.getParent()).removeView(oldOverlay);
-            }
-            sRotationOverlayRef = new WeakReference<>(null);
-            android.graphics.Bitmap old = sRotationSnapshot;
-            sRotationSnapshot = bmp;
-            sRotationSnapshotAtMs = SystemClock.uptimeMillis();
-            sRotationSnapshotAttachAtMs = 0L;
-            if (old != null && old != bmp && !old.isRecycled()) old.recycle();
-            AmLog.i(TAG, "rotation snapshot captured " + bw + "x" + bh + " src=" + w + "x" + h);
-        } catch (Throwable t) {
-            AmLog.e(TAG, "rotation snapshot FAILED", t);
-        }
-    }
 
     /** 新 Activity 首帧加一层旧窗口快照；900ms 后淡出，让 AM 自己的横屏首帧接上。 */
     private static void maybeAttachRotationSnapshot(final Activity a) {
         if (sCurtainOff) return; // 1.5.0：旧窗口快照停用，黑屏的另一半来源
-        if (!ROTATION_SNAPSHOT_ENABLED) return;
         if (a == null || !sWant) return;
         final android.graphics.Bitmap bmp = sRotationSnapshot;
         if (bmp == null || bmp.isRecycled()) return;
@@ -9946,40 +9202,6 @@ public class LandscapeCore {
         }
     }
 
-    /** 把自己刚抓的竖屏旧帧旋成横屏尺寸，给新 Activity 当 window background。
-     *  位图只用于 1 秒左右的灰壳阶段，之后会被 AM 自己画的内容盖住；不参与点击。 */
-    private static android.graphics.Bitmap rotationWindowBackground(Activity a) {
-        android.graphics.Bitmap src = sRotationSnapshot;
-        if (src == null || src.isRecycled()) return null;
-        try {
-            int rotation;
-            try {
-                rotation = a.getWindowManager().getDefaultDisplay().getRotation();
-            } catch (Throwable t) {
-                rotation = 0;
-            }
-            android.content.res.Configuration cfg = a.getResources().getConfiguration();
-            if (rotation == 0 && cfg.orientation
-                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-                rotation = 1;
-            }
-            android.graphics.Matrix m = new android.graphics.Matrix();
-            if (rotation == 1) m.postRotate(90f);
-            else if (rotation == 2) m.postRotate(180f);
-            else if (rotation == 3) m.postRotate(270f);
-            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
-                    src, 0, 0, src.getWidth(), src.getHeight(), m, true);
-            if (out == src) {
-                // 旋转角度为 0 时 createBitmap 可能直接返回 src；窗口背景会持有它，
-                // 后面 clearRotationSnapshot recycle 就会变成 recycled bitmap。
-                out = src.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
-            }
-            return out;
-        } catch (Throwable t) {
-            AmLog.e(TAG, "rotation background FAILED", t);
-            return null;
-        }
-    }
 
     /** 1.2.12：只取当前封面主色，不抓旧窗口。新 Activity 先铺一层同色背景，等播放页/封面就绪后淡出。 */
     private static void captureRotationCoverColor(final Activity a) {
@@ -10054,12 +9276,6 @@ public class LandscapeCore {
         return android.graphics.Color.HSVToColor(hsv);
     }
 
-    private static int coverDarken(int color, float factor) {
-        int r = Math.round(((color >> 16) & 0xFF) * factor);
-        int g = Math.round(((color >> 8) & 0xFF) * factor);
-        int b = Math.round((color & 0xFF) * factor);
-        return android.graphics.Color.argb(255, Math.min(255, r), Math.min(255, g), Math.min(255, b));
-    }
 
     private static void maybeAttachRotationCover(final Activity a) {
         if (sCurtainOff) return; // 1.5.0：黑幕停用
@@ -11458,25 +10674,6 @@ public class LandscapeCore {
         return false;
     }
 
-    private static boolean playerVisible(Activity activity) {
-        if (activity == null) {
-            activity = sActivity;
-        }
-        if (activity == null) {
-            return false;
-        }
-        try {
-            View decorView = activity.getWindow().getDecorView();
-            int i = activity.getResources().getDisplayMetrics().heightPixels / 2;
-            LinkedHashMap linkedHashMap = new LinkedHashMap();
-            boolean scan = scan(decorView, i, linkedHashMap);
-            AmLog.i(TAG, "scan found=" + scan + " playerViews=" + linkedHashMap);
-            return scan;
-        } catch (Throwable th) {
-            AmLog.e(TAG, "scan FAILED", th);
-            return false;
-        }
-    }
 
     private static boolean scan(View view, int i, Map<String, String> map) {
         if (view == null) {

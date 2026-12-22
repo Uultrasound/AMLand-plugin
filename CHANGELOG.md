@@ -1,3 +1,118 @@
+## 2.1.0（旧基线首次瘦身）
+
+- 主线回到 2.0.16 真机验证过的 `LandscapeCore`，3.0 重写归档在分支 `3.0.0-a1`（不再作为主线）。
+- 删除已长期关闭的实验功能：`QUEUE_DOCK_ENABLED` 整套 dock 队列（`queueTweak` 尾部 251 行）、`QUEUE_WIDEN_ENABLED`、`ROTATION_SNAPSHOT_ENABLED` 旧窗口快照链（`captureRotationSnapshot` / `rotationWindowBackground` / `showOldFrameFreeze` / `coverDarken`）。
+- 删除 30 个确认无调用点的方法（`setChildCount`、`hideQueueFloatButtons`、`widenQueueHost`、`hideHistoryRow`、`clearQueueViaService`、`autoDumpQueue`、`ipqDumpTree`、`logQueueDiag`、`ipqShiftPane*`、`ipqReturnNow`、`squeezePlayerForQueue`、`findNativeClear` 等）与 16 个只声明未使用的字段。
+- `LandscapeCore.java` 12,068 行 → 10,837 行（-1,231 行）。行为与 2.0.16 一致，用于真机回归。
+
+## 3.0.0-alpha3
+
+- `DetachGuard` 验证有效：alpha2 在真机完整跑完进出横屏/开关/回竖屏，无 FATAL。
+- 修 Spacing 日志里每 500ms 刷 `translations lost -> re-apply`：记录具体失配原因（host ty / ancestor / vol ty）便于定位；进入横屏前 3 秒如果 AM++ SongColumn 几何还没建好，不再先套 dp 兜底（避免先跳一下），等它建好直接按几何贴底。
+
+## 3.0.0-alpha2
+
+修 alpha1 一进横屏 ~3 秒必现的闪退：`ViewGroup.dispatchDetachedFromWindow` 空指针（`FragmentContainerView.removeView`）。
+
+- 根因：Android 17 在 `dispatchDetachedFromWindow` 遍历子视图期间，子视图的 `onDetachedFromWindow` 同步 remove 兄弟视图（AM++ `TabletSongColumnLayout` 脱窗 → FragmentManager 销毁事务），`mChildren` 前移留 null 洞 → 框架循环按旧 count 读到 null 直接 NPE。2.0.6 就是修这个（旧 core 的 detach watcher），重写时被砍掉后 alpha1 复现。
+- 修复：新增最小化 `DetachGuard`（约 150 行）——只保留 ① 遍历期间 defer 非 RecyclerView 父容器的 `remove*`；② 遍历前压实已存在的 null 洞。只在横屏会话/播放页窗口生效，`RecyclerView` 内部清理原样放行。
+
+## 3.0.0-alpha1
+
+推翻重写的第一版内核（新包 `io.github.uultrasound.amland.v3`，旧 `LandscapeCore.java` 保留在仓库里但不再编译/加载）。
+
+- 只保留 4 个模块：`V3`（生命周期/开关/主循环）、`Sheet`（三点菜单注入与点击）、`Orientation`（锁横屏/离开播放页自动回竖屏）、`Spacing`（2.0.14~2.0.16 验证过的 SongColumn 几何底部间距 + translation 丢失重贴）。
+- 去掉：ipq 自制队列/pro­warm、detach watcher、RV detach shield、旋转快照/黑幕、tap proxy、歌词修复/裁切、徽标缩放等全部历史补丁（本 alpha 版横屏里点队列会用 AM/AM++ 原生表现，右栏队列在 a2 以精简版回归）。
+- 版本号 3.0.0-alpha1 (3001)。
+
+## 2.0.16
+
+把底部间距的判定锁死为「横屏 + 实际在播放页」。
+
+- `tuneLandscapeSpacing` 入口加两道门：`!land` 直接 return；`!hasActivePlayerPage(a)`（`PlayerMainFragment` 的视图挂在窗口上）直接 return。
+- 以前只要屏幕方向是横屏，在设置页/音质页/其他页面也会进来跑；几何读不到时还会走固定 dp 兜底去平移同名 id 的视图。现在非播放页一律不碰。
+
+## 2.0.15
+
+修「点一下『无损』徽标后横屏 UI 整体上移」：2.0.14 的几何本身没错，是**重进播放页后位移被丢了**。
+
+- **现象与实测**：刚进横屏（图一）正常；点「无损」徽标（AM 跳到音质/相关页面再返回，PlayerMainFragment 视图整棵重建）回来（图二）后，进度条上移 20px、播放行上移 46px、音量条上移 65px——正好等于 2.0.14 算的 `controlDy=19.5 / modeDy=45.5 / volumeDy=65`，也就是我们设的 `translationY` 全没了，退回 AM++ 原始几何。
+- **根因**：`tuneLandscapeSpacing` 的签名只含屏幕/容器/`player_controls`/`play_pause` 的尺寸和 top。视图重建后这些数值一模一样 → `sig == sSpacingSig` 直接 return，既没重算也没重新 setTranslationY。日志里 23:43:38 重新 `landscape applied` 之后也确实没有任何新的 `geom:` 行。
+- **修复**：① 签名加入 `player_container` / `player_controls` / `play_pause` 的 `System.identityHashCode`（视图换实例必重算）；② 即使签名没变，也检查上次设置 translation 的 `player_controls` / 音量条是否还是同一批视图、translation 是否还在（`spacingTranslationsIntact`），不在就强制重走一遍，并打日志 `spacing: translations lost (view rebuilt/AM++ re-place) -> re-apply`。
+
+## 2.0.14
+
+横屏底部间距不再自己瞎写 dp，直接读 AM++ 排好的 `SongColumn` 几何来对齐。
+
+- **思路**：AM++ 1.7.5 的平板双栏本身就是 `TabletSongColumnLayout` 用 `TabletArtworkLayoutPolicy.songColumn(...)` 算出一份 `SongColumn`（`progressTop / progressHeight / mediaTop / mediaButtonSize / volumeTop / volumeHeight / controlsBottom`），再用 `Properties.bounds` 把 `player_controls`、seek 行、播放行、音量条、随机/循环 `ModeButton` 摆好；徽标（`audio_badge_with_text` / `audio_badge_no_text` / `karaoke_badge`）在不在，它自己会通过 `nativeProgressLabelHeight()` 重算 `progressHeight`。我们之前用固定 16/30/8dp + `bottomShift` 是在它上面硬叠平移，徽标消失时对不上。
+- **做法**：反射 `FragmentTabletDualPaneCoordinator.sessions` → `session.songColumn.getCurrentGeometry()`，取当前 `SongColumn` 的数值当基准，按「底边 12dp → 音量条(`volumeHeight`) → 间距 6dp → 播放行(`mediaButtonSize`) → 间距 8dp → seek 行底」这摞从下往上反推各层位移：
+  `controlDy = targetSeekBottom - (rawTop + progressHeight)`；`modeDy = targetPlayTop - (rawTop + mediaTop - progressTop)`；`rowDy = modeDy - controlDy`；`volumeDy = targetVolTop - (rawTop + volumeTop - progressTop)`。
+  这样 `modeDy == controlDy + rowDy` 恒等（不会再出现 2.0.12 播放行多走一份 extra 的错位），徽标被替换/隐藏时 `progressHeight` 变多少就自动补多少，整套永远贴底。
+- **兜底**：AM++ 版本变了/拿不到 `SongColumn` 时自动退回 2.0.11 的固定 dp 方案（日志 `geom: SongColumn unavailable -> fallback dp spacing`）；`guardVolumeClearance` 仍保留。
+- 日志字段：`geom: rawTop=… ph=… mediaOff=… volOff=… mediaH=… volH=… -> controlDy=… rowDy=… modeDy=… volumeDy=… screenH=…`。
+
+## 2.0.13
+
+回退 2.0.12 的「自适应贴底」，恢复 2.0.11 的横屏间距表现。
+
+- **2.0.12 为什么错了**：横屏下底部是两套独立坐标系的叠加——`player_controls`（AM 原生，在 `player_container` 里，seeking 行 + 播放行）和 AM++ 平板模式的 `TabletSongColumnLayout`（整屏 overlay，随机/循环 `ModeButton` + `IosVolumeSliderView`，布局坐标即屏幕坐标）。原先是 `controlDy(19.5) + rowDy(26) = 45.5 == modeDy(45.5)`，播放行和随机/循环恰好对齐。2.0.12 把 extra 同时加进 controlDy 和 rowDy，播放行总共多走了 `2×extra`，而 ModeButton 只多了 `1×extra`，两者错开 43px；播放行还压到「无损」/时间行上，随机/循环则压到进度条上。
+- **处理**：整块删除那 30 行自适应代码，源码回到 2.0.11 的固定值（16/30/8dp + `bottomShift` + 高分屏 `rowDy += 10dp`）。2.0.11 的闪退修复（离开播放页 drop 预热、容器脱窗 drop 预热）保留。
+- **遗留**：开启人声分离插件时「无损」徽标被其 `PlayerBadgeBinder` 接管而消失，`player_controls` 变矮导致整块上移——这个问题需要先在「开着人声分离」的状态下量一遍真实坐标（`player_controls` / `player_container` / `ModeButton` / `IosVolumeSliderView` 的 bounds），再按同一偏移量同时移动三层，不能再把 extra 只加在部分层上。
+
+## 2.0.12
+
+修横屏左栏控件块「吊在半空」的上移观感，并厘清徽标消失的归属：
+
+- **实测**（K80 Ultra 横屏 2772×1280，`uiautomator dump` 原始坐标）：`player_container=[58,256][1345,1247]`、`player_controls=[387,928][1091,1176]`、音量条底边 1176、`audio_badge_with_text=[649,982][830,1053]` 存在、歌词行 423–1264。控件块底距容器底 71px、距屏底 104px。
+- **「无损」徽标消失不是 AMLand 造成的**：`tuneAudioBadge()` 只对徽标做 scale，全文件没有任何对 `audio_badge_with_text` 的 `GONE`/`removeView`。徽标消失与「人声分离（Audio-Enhancer / sing-for-android）」同时出现——它通过 `PlayerBadgeBinder` 接管播放页徽标并换成自己的按钮。实测未启用它时徽标在 [649,982][830,1053]。
+- **上移的真实机制**：人声分离隐藏 `audio_badge_with_text` 后，`seek_bar_controls` 少了约 71px 一行，`player_controls` 变矮，整块在 `ConstraintLayout` 里向上收，固定 16/30/8dp 位移补不回来，底部就空出 100~180px。
+- **修复**：不再只靠固定 dp。按 `player_controls` 的父容器真实底边反推需要再下压多少（目标 = 父底 - 8px），整块一起移动、内部间距不变，上限 40dp 防止顶到标题；日志 `bottom adaptive extra=… controlsBottom=… target=… parentBottom=…`。原先的 `bottom safe shift`（防音量条出屏）保留。
+- 同时保留 2.0.11 的预热清理（离开播放页 / 容器脱窗即 drop）。
+
+## 2.0.11
+
+修 21:58:06 / 21:58:23 两次实机崩溃（装人声分离插件后「播放页 → 设置 → 音频质量」必崩）：
+
+- **栈**：`IllegalArgumentException: No view found for id 0x8 (unknown) for fragment NewPlayerQueueViewFragment{…} tag=amland_prewarm`，第一次在 `m$f.run`（FM pending add），第二次在 `onBackPressed → m.V()`（FM 恢复/回退）。
+- **根因**：2.0.8 为了保护预热事务，把预热容器挂进 `PlayerMainFragment` 自己的视图（不再挂 DecorView）。但离开播放页时该视图被销毁，容器随之消失，而预热 fragment 仍留在 childFM。此后 FM 执行挂起的 add、或按返回键恢复时，按动态容器 id 找不到视图，直接 FATAL。日志里 `21:58:00.774 tick: activePlayerPage=false` 之后没有任何清理动作，6 秒后就崩了。
+- **为什么像“人声分离的锅”**：AM++ 的人声分离（Sing）接管歌词页与播放控件，改变了进入设置页时 `PlayerMainFragment` 视图销毁/重建的时序，更容易踩中这个孤儿 fragment，所以“不装就没事”。但崩溃栈里只有 AMLand 的 `amland_prewarm`，根因在我们。
+- **修复**：① `tick` 中 `activePlayerPage` 翻成 `false` 时立即 `dropPrewarmFragment()`，不再把预热留到下一个页面；② 预热容器加 `OnAttachStateChangeListener`，容器脱离窗口时下一帧拆掉 fragment（比 1.5s 的 tick 快，覆盖毫秒级销毁路径）。两条路径都走既有的 `dropPrewarmFragment` → `defusePrewarmFragment` 兜底。
+- 2.0.10 的真根视图预取、按屏宽离屏、`id()`/`collectViews` 跳过预热子树、`lyricBottomTop` 优先 `player_controls` 全部保留。
+
+## 2.0.10
+
+修 2.0.9 实机 logcat 复现的横屏 UI 错位（歌词区被压高、底部按钮压住歌词）：
+
+- **根因**：`prewarmQueue` 按方法表顺序取第一个 0 参返回 View 的 getter，结果抓到 `PlayerMainFragment` 内部 704×704 的封面子视图，而不是播放页根布局。预热队列被挂进封面容器，且只按自身宽度 `w+8` 平移，仍落在屏幕内布局；队列里的 `controls / player_controls / current_player_item / vocal_ctrl` 又被 `Activity.findViewById` 优先命中，导致 `lyricBottomTop` 从真实 `player_controls` 的 928 被错误压到 880，`clipBot` 从 1115 收到 1067，底部按钮上移压住最后一行歌词。
+- **修复**：`fragViewOf` 优先用仍保留的 `Fragment.getView()` 取真正根视图；预热容器改为挂到 `PlayerMainFragment` 根布局，并校验其中确实包含 `player_fragments_host`；预热根按整屏宽度 `decorW+8` 推到屏幕外，不再停在屏内。
+- **隔离预热子树**：`id(Activity, name)` 命中 `amland_prewarm` 子树时改为在 decor 上重扫并跳过预热子树；`collectViews` 同样跳过预热子树；`lyricBottomTop` 优先 `player_controls`、排除预热/队列悬浮层和零宽视图。
+- 2.0.9 的 `hasActivePlayerPage` 门控、无 `PlayerMainFragment` 不预热、反射缓存、`FullWidthAlphaGradientFlexboxLayout.v()` 渐变 mask 占位保持不变。
+
+## 2.0.9
+
+基于 AM 7.1.0 反编译结构做稳定性/流畅度优化：
+
+- **播放页判断改为 Fragment 事实**：新增 `hasActivePlayerPage()`，只有当前 Fragment 树里存在已挂窗的 `PlayerMainFragment` 才跑 `watchFragments / uiTweak / queueTweak / ipqPatrolArtwork / paneGuard / 自动横屏`；进「设置 → 音频质量」（NavHost 的 `AudioQualitySettingsFragment`）时直接跳过这些重活，不再沿用旧 sheet state 误触发预热。
+- **预热入口双保险**：`maybePrewarmQueue` 先检查 `hasActivePlayerPage`；`tick` 在 `sGrace` 恢复、主播放态、自动进横屏、按住横屏等分支都要求 `playerPage=true`。
+- **反射缓存**：按 `Class` 缓存 `allMethods()`、View getter 候选表、`getChildFragmentManager` 访问器，减少每个 tick 重建方法表和重复扫描；`fragViewOf` / `prewarmQueue` 改用缓存候选。
+- **人声渐变 guard 补 `v()`**：`FullWidthAlphaGradientFlexboxLayout.v()` 清空 Q/R 后立即补零高度 key=0 占位，防 `PlayerLyricsViewFragment.C2()` 在 `w()` 重算前取 `Q.get(0)` NPE。
+- 2.0.8 的无 PlayerMainFragment 不预热、不挂 DecorView 的修复保持。
+
+## 2.0.8
+
+修实机 logcat（20:59:29）抓到的 `No view found for id 0x3 … tag=amland_prewarm` 闪退：
+
+- **根因**：在「设置 → 音频质量」（`AudioQualitySettingsFragment`）时 `tick → queueTweak` 仍触发队列预热；当前没有 `PlayerMainFragment`，`prewarmQueue` 仍把预热容器挂到 `DecorView`，再用 Activity FM 做 `commitNow`。Activity FM 的宿主容器不是 DecorView，找不到动态容器 id `0x3`，抛 `IllegalArgumentException: No view found`；`commitPrewarmSync` 虽然 catch 住，但 FragmentManager 已留下 pending add，随后 `m$f.run` 在主线程执行它，直接 `FATAL EXCEPTION`。这也解释了 RNSol 的返回键闪退。
+- **修复**：没有 `PlayerMainFragment` 时直接放弃本次预热，不再退回 `DecorView`；预热根只允许挂到 `PlayerMainFragment` 自己且已挂窗、有尺寸的视图里；`addView` 后再验证预热事务实际使用的 FM 宿主（childFM=PlayerMainFragment 视图，Activity FM=decor）能否通过 `findViewById` 找到容器，找不到就撤掉并放弃，避免把坏事务交给 FragmentManager。
+- 2.0.7 的 `RecyclerView` detach 放行与返回键/保存态 prewarm 清理一并保留。
+
+## 2.0.7
+
+修 Issue #1 的两个新栈：
+
+- **横屏转屏/Activity relaunch 确定性闪退**：`2.0.6` 的 `deferRemoval` 把 `ViewGroup.removeView*` 在 detach 期间一律跳过，连 `RecyclerView.onDetachedFromWindow → removeAndRecycleAllViews → removeViewAt` 也被拦了，子 View 保持 `isAttached:true`，随即抛 `IllegalArgumentException: Scrapped or attached views may not be recycled`（`listen_now_recycler`）。2.0.7 对 `RecyclerView` / `EpoxyRecyclerView` 放行内部删除，不再 defer。
+- **按返回键 `No view found for id 0x2 … tag=amland_prewarm`**：记录预热实际使用的 `txFm`，清理时优先从该 FM 移除 fragment（parent 弱引用失效时从 fragment 自身反查 FM），不再出现只清引用却把 orphan fragment 留进 FM 的情况；`Activity.onBackPressed` 前先清理预热；FM 保存态过滤改成按 FM 类/方法分别安装，覆盖 PlayerMainFragment 的 childFM；清理失败时保留引用后续重试，不再丢弃 `sPrewarmFragRef`。
+
 ## 2.0.6
 
 修 18:51:13 退出播放页回竖屏时（`returnTransition=true`，Activity relaunch）在 `MainActivity.onDestroy` 抛出的 `ViewGroup.dispatchDetachedFromWindow` NPE：
