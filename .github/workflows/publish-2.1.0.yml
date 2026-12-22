@@ -1,0 +1,80 @@
+name: publish-2.1.0
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-2.1.0.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-release') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply AMLand 2.1.0 source
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/Mzqj95WV6Q" -o /tmp/amland-2.1.0-source.zip
+          echo "7937a0641bf2f222bec0e130d7b9968652e7e9b6e3d2f3343a0d0643b60aaf22  /tmp/amland-2.1.0-source.zip" | sha256sum -c -
+          rm -rf /tmp/amland-2.1.0-source
+          mkdir -p /tmp/amland-2.1.0-source
+          unzip -q /tmp/amland-2.1.0-source.zip -d /tmp/amland-2.1.0-source
+          cp -a /tmp/amland-2.1.0-source/. .
+
+      - name: Commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md src
+          git commit -m "release: AMLand 2.1.0 source [skip-release]" || true
+          git push origin HEAD:main || true
+
+      - name: Download prebuilt plugin
+        run: |
+          mkdir -p dist
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/6GLdMRmv8h" -o dist/amland-2.1.0.zip
+          echo "574f3bd737070db134681db4ffecc13b93b9c1f782c8b52c7f13d9997b258436  dist/amland-2.1.0.zip" | sha256sum -c -
+          test -s dist/amland-2.1.0.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1.0
+          name: AMLand 2.1.0
+          target_commitish: main
+          draft: false
+          prerelease: false
+          body: |
+            AMLand 2.1.0 —— 汇总 2.0.7～2.0.16 的全部修复，并首次对旧基线做死代码瘦身。已验证组合：Apple Music 7.1.0 (1635) + AM++ 1.7.5。
+
+            ## 主要修复（2.0.7～2.0.16）
+
+            - **横屏转屏确定性闪退（detach 路径）**：2.0.7 起 detach 期间不再拦 `RecyclerView` 内部删除，修复 `Scrapped or attached views may not be recycled`。
+            - **`amland_prewarm` 预热闪退**：2.0.8 / 2.0.11 / 2.0.13 补预热 fragment 生命周期防线——没有 `PlayerMainFragment` 不预热；容器必须已挂窗、`commitNow` 前校验 FM 可用；离开播放页或容器脱窗立即清理；返回键前先清预热并在 FM 保存态里剔除预热 fragment。
+            - **转屏后队列「加载失败」**：FM 缓存绑定 Activity，不再命中已 destroyed 的旧 FM。
+            - **横屏底部间距**：2.0.14 起直接读取 AM++ `SongColumn` 几何反推位移；2.0.15 修复点「无损」徽标/返回播放页后视图重建导致 translation 丢失、UI 整体上移；2.0.16 限制只在横屏且实际在播放页时生效。
+            - **横屏歌词视口上移 / 点队列先闪原生列表**：2.0.4 / 2.0.10 修正预热根视图误抓封面、隔离预热子树，`lyricBottomTop` 优先 `player_controls`。
+            - **菜单首次打开注入行缺失 / 取消横屏点击路径**：2.0.2 起按几何兜底并每 200ms 补挂，改为 attach 监听驱动点击，不依赖菜单打开后的短窗口。
+
+            ## 2.1.0 瘦身
+
+            - 主线回到 2.0.16 真机验证过的 `LandscapeCore`；3.0 极简内核重写归档在分支 `3.0.0-a1`。
+            - 删除长期关闭的实验功能：`QUEUE_DOCK_ENABLED`、`QUEUE_WIDEN_ENABLED`、`ROTATION_SNAPSHOT_ENABLED` 旧窗口快照链。
+            - 删除 30 个无调用方法、16 个未使用字段；`LandscapeCore.java` 12,068 → 10,837 行，行为与 2.0.16 一致，真机回归无 FATAL。
+
+            ## 已知遗留
+
+            - 打开队列面板首帧仍可能抛一次 `Scrapped or attached views may not be recycled`，由 260ms 重试补挂，界面上看不到。
+            - 无歌词的歌曲展开队列时左栏不会位移，封面和底部控件会被右栏盖住一部分。
+            - Issue #1 反馈的预热 / detach 闪退已按崩溃栈处理，待反馈者真机复测确认。
+
+            ## 安装
+
+            下载 `amland-2.1.0.zip`，不要解压；AM++ →「插件」→ 右上角 `+` → 导入该 zip → 启用 → 重启 Apple Music。
+          files: dist/amland-2.1.0.zip
