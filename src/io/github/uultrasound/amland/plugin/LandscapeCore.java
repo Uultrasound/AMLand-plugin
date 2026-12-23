@@ -89,6 +89,7 @@ public class LandscapeCore {
     private static int sLastLoggedState = -99;
     /** 2.0.9：当前活跃 Fragment 树上是否存在已挂窗的 PlayerMainFragment。 */
     private static boolean sLastPlayerPageActive = true;
+    private static boolean sLastLyricsPageActive = false;
     private static boolean sWant = false;
     private static boolean sAppliedLandscape = false;
     // 1.2.9：旋转前抓一张旧窗口快照，新 Activity 首帧先盖上去，避免 AM 灰底/背景空窗露出来。
@@ -1161,7 +1162,8 @@ public class LandscapeCore {
      *  其余全部放行 AM 自己的 setRequestedOrientation，不再“每一枪都改”。 */
     static boolean wantKeepLandscape() {
         if (sEntering) return SystemClock.uptimeMillis() - sEnterAtMs < 3000L;
-        return isPlayerState(sSheetKnown ? sSheetState : -1);
+        if (isPlayerState(sSheetKnown ? sSheetState : -1)) return true;
+        return sSheetKnown && sSheetState == SHEET_COLLAPSED && hasAttachedLyricsFragment(sActivity);
     }
 
     public static void onSheetCall(XC_MethodHook.MethodHookParam methodHookParam) {
@@ -2302,8 +2304,9 @@ public class LandscapeCore {
             sig = sig * 31 + System.identityHashCode(pc0) * 3
                     + System.identityHashCode(pctl0) * 5
                     + System.identityHashCode(pp0) * 7;
-            if (sig == sSpacingSig && spacingTranslationsIntact(playerControls0(a))) return;
-            if (sig == sSpacingSig) {
+            if (sig == sSpacingSig && !sSpacingFallbackActive
+                    && spacingTranslationsIntact(playerControls0(a))) return;
+            if (sig == sSpacingSig && !sSpacingFallbackActive) {
                 AmLog.i(TAG, "spacing: translations lost (view rebuilt/AM++ re-place) -> re-apply");
             }
             sSpacingSig = sig;
@@ -2312,6 +2315,7 @@ public class LandscapeCore {
             View controls = null;
             View playerControls = null;
             View volume = null;
+            boolean volumeOnScreen = false;
             for (int i = 0; i < all.size(); i++) {
                 View v = all.get(i);
                 int[] p = inWin(v);
@@ -2322,9 +2326,14 @@ public class LandscapeCore {
                 if (playerControls == null && "player_controls".equals(idName(v)) && v.getWidth() > 200) {
                     playerControls = v;
                 }
-                if (volume == null && "IosVolumeSliderView".equals(v.getClass().getSimpleName())
-                        && v.getWidth() > 100) {
-                    volume = v;
+                if ("IosVolumeSliderView".equals(v.getClass().getSimpleName())
+                        && v.getWidth() > 100 && !inPrewarmSubtree(v)) {
+                    int[] vp0 = inWin(v);
+                    boolean onScreen0 = v.isShown() && vp0[1] > -v.getHeight() && vp0[1] < screenH;
+                    if (volume == null || (onScreen0 && !volumeOnScreen)) {
+                        volume = v;
+                        volumeOnScreen = onScreen0;
+                    }
                 }
             }
             // 队列关闭时左栏可能没有 #controls 包裹层，直接只有 #player_controls；
@@ -2392,62 +2401,136 @@ public class LandscapeCore {
                 rowDy = gRow;
                 modeDy = gMode;
                 volumeDy = gVolume;
-            } else {
-                // 读不到 AM++ 的 SongColumn（AM++ 版本变了/会话还没建好）时退回 2.0.11 的固定 dp 方案
-                if (land && !sGeomMissLogged) {
-                    sGeomMissLogged = true;
-                    AmLog.i(TAG, "geom: SongColumn unavailable -> fallback dp spacing");
-                }
-                controlDy = land ? LAND_CONTROLS_DY_DP * d : 0f;
-                volumeDy = land ? LAND_VOLUME_DY_DP * d : 0f;
-                rowDy = land ? LAND_PLAY_ROW_DY_DP * d : 0f;
-                modeDy = land ? (LAND_CONTROLS_DY_DP + LAND_PLAY_ROW_DY_DP) * d : 0f;
-                float bottomShift = 0f;
-                if (land && volume != null) {
-                    int[] vp = inWin(volume);
-                    float currentVolumeDy = volume.getTranslationY();
-                    float baseBottom = vp[1] + volume.getHeight() - currentVolumeDy;
-                    float safeBottom = Math.max(36f, 12f * d);
-                    float allowedVolumeDy = screenH - safeBottom - baseBottom;
-                    if (allowedVolumeDy < volumeDy) {
-                        bottomShift = Math.max(allowedVolumeDy - volumeDy, -48f * d);
-                        controlDy += bottomShift;
-                        volumeDy += bottomShift;
-                        rowDy += bottomShift;
-                        modeDy += bottomShift;
-                        if (Math.abs(bottomShift - sLastBottomShift) > 1f) {
-                            sLastBottomShift = bottomShift;
-                            AmLog.i(TAG, "bottom safe shift=" + bottomShift
-                                    + " screenH=" + screenH + " baseBottom=" + baseBottom
-                                    + " safe=" + safeBottom + " volBottom=" + (vp[1] + volume.getHeight()));
-                        }
+                sSpacingFallbackActive = false;
+                sAppliedHostRef = controlHost == null ? null : new java.lang.ref.WeakReference<View>(controlHost);
+                sAppliedVolumeRef = volume == null ? null : new java.lang.ref.WeakReference<View>(volume);
+                sAppliedControlDy = controlDy;
+                sAppliedVolumeDy = volumeDy;
+                if (controlHost != null) {
+                    if (Math.abs(controlHost.getTranslationY() - controlDy) > 0.5f) {
+                        controlHost.setTranslationY(controlDy);
                     }
                 }
-                if (land && screenH >= 1200 && d >= 3.0f) {
-                    rowDy += 10f * d;
+                if (volume != null) {
+                    if (Math.abs(volume.getTranslationY() - volumeDy) > 0.5f) {
+                        volume.setTranslationY(volumeDy);
+                    }
+                }
+                tunePlayRow(a, controlHost, rowDy, d);
+                tuneModeButtons(all, screenW, modeDy, d);
+                guardVolumeClearance(a, dec, all, land, screenW, d);
+            } else {
+                // 2.1.4：AM++ 的 SongColumn 还没建好（冷启动/重进横屏的头几帧）时，旧版固定 dp
+                // 平移会把播放行往下推、音量条却留在原地，音量条直接压在随机/循环上。
+                // 这里改成按各控件真实窗口坐标直接贴底摆放；并且兜底期间每个 tick 都重试读
+                // SongColumn，一旦 AM++ 会话就绪就自动切回几何方案，不靠用户点队列来触发重算。
+                sSpacingFallbackActive = true;
+                boolean applied = applyMeasuredFallback(a, dec, all, screenW, screenH, d, volume);
+                if (!sGeomMissLogged) {
+                    sGeomMissLogged = true;
+                    AmLog.i(TAG, "geom: SongColumn unavailable -> measured fallback applied=" + applied);
+                }
+                if (applied) {
+                    sAppliedHostRef = controlHost == null ? null : new java.lang.ref.WeakReference<View>(controlHost);
+                    sAppliedVolumeRef = volume == null ? null : new java.lang.ref.WeakReference<View>(volume);
+                    sAppliedControlDy = controlHost == null ? Float.MIN_VALUE : controlHost.getTranslationY();
+                    sAppliedVolumeDy = volume == null ? Float.MIN_VALUE : volume.getTranslationY();
+                } else {
+                    sAppliedHostRef = null;
+                    sAppliedVolumeRef = null;
+                    sAppliedControlDy = Float.MIN_VALUE;
+                    sAppliedVolumeDy = Float.MIN_VALUE;
                 }
             }
-            sAppliedHostRef = controlHost == null ? null : new java.lang.ref.WeakReference<View>(controlHost);
-            sAppliedVolumeRef = volume == null ? null : new java.lang.ref.WeakReference<View>(volume);
-            sAppliedControlDy = controlDy;
-            sAppliedVolumeDy = volumeDy;
-            if (controlHost != null) {
-                if (Math.abs(controlHost.getTranslationY() - controlDy) > 0.5f) {
-                    controlHost.setTranslationY(controlDy);
-                }
-            }
-            if (volume != null) {
-                if (Math.abs(volume.getTranslationY() - volumeDy) > 0.5f) {
-                    volume.setTranslationY(volumeDy);
-                }
-            }
-            tunePlayRow(a, controlHost, rowDy, d);
-            tuneModeButtons(all, screenW, modeDy, d);
-            guardVolumeClearance(a, dec, all, land, screenW, d);
         } catch (Throwable t) {
             AmLog.e(TAG, "tuneLandscapeSpacing FAILED", t);
         }
     }
+
+    /** 2.1.4：SongColumn 未就绪时的兜底排布。按窗口实测坐标把音量条钉在安全底边，
+     *  再把随机/循环、上一首/播放/下一首这一行按真实高度放到音量条上方固定间距；
+     *  每个控件按「当前实际位置 → 目标位置」增量改 translationY，不受 AM++ 重排/重复平移影响。 */
+    private static boolean applyMeasuredFallback(Activity a, View dec, java.util.List<View> all,
+                                                 int screenW, int screenH, float d, View volume) {
+        if (a == null || dec == null || all == null) return false;
+        try {
+            float safeBottom = Math.max(36f, 12f * d);
+            float gapVP = 6f * d;
+            int maxSize = (int) (80 * d);
+            int rowBand = (int) (12 * d);
+            int pid = a.getResources().getIdentifier("play_pause", "id", a.getPackageName());
+            View play = pid == 0 ? null : dec.findViewById(pid);
+            if (play != null && (play.getVisibility() != View.VISIBLE || !play.isShown()
+                    || inPrewarmSubtree(play))) {
+                play = null;
+            }
+            if (play != null) {
+                int[] pp = inWin(play);
+                if (pp[0] < 0 || pp[0] >= screenW / 2) play = null;
+            }
+            java.util.ArrayList<View> rows = new java.util.ArrayList<View>();
+            if (play != null && play.getParent() instanceof ViewGroup) {
+                ViewGroup parent = (ViewGroup) play.getParent();
+                int beaconTop = play.getTop();
+                for (int i = 0; i < parent.getChildCount(); i++) {
+                    View ch = parent.getChildAt(i);
+                    if (ch == null || ch.getVisibility() != View.VISIBLE || !ch.isShown()) continue;
+                    if (ch.getWidth() <= 0 || ch.getWidth() > maxSize) continue;
+                    if (ch.getHeight() <= 0 || ch.getHeight() > maxSize) continue;
+                    if (Math.abs(ch.getTop() - beaconTop) > rowBand) continue;
+                    rows.add(ch);
+                }
+            }
+            for (int i = 0; i < all.size(); i++) {
+                View v = all.get(i);
+                if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) continue;
+                if (!"ModeButton".equals(v.getClass().getSimpleName())) continue;
+                if (v.getWidth() <= 0 || v.getWidth() > maxSize) continue;
+                if (v.getHeight() <= 0 || v.getHeight() > maxSize) continue;
+                int[] p = inWin(v);
+                if (p[0] < 0 || p[0] >= screenW / 2) continue;
+                rows.add(v);
+            }
+            float volH = 0f;
+            if (volume != null && volume.getVisibility() == View.VISIBLE && volume.isShown()) {
+                volH = volume.getHeight() > 0 ? volume.getHeight() : 54f;
+            }
+            float rowH = 0f;
+            for (int i = 0; i < rows.size(); i++) {
+                View v = rows.get(i);
+                if (v.getHeight() > rowH) rowH = v.getHeight();
+            }
+            if (volH <= 0f && rowH <= 0f) return false;
+            if (volH <= 0f) volH = 54f;
+            if (rowH <= 0f) rowH = 88f;
+            float targetVolTop = screenH - safeBottom - volH;
+            float targetRowTop = targetVolTop - gapVP - rowH;
+            boolean moved = false;
+            if (volume != null && volume.getVisibility() == View.VISIBLE && volume.isShown()) {
+                int[] vp = inWin(volume);
+                float dv = targetVolTop - vp[1];
+                if (Math.abs(dv) > 0.5f) {
+                    volume.setTranslationY(volume.getTranslationY() + dv);
+                    moved = true;
+                }
+            }
+            // 播放行和 ModeButton 各自按真实 top 对齐到同一行顶；已经对齐的跳过，避免抖动。
+            for (int i = 0; i < rows.size(); i++) {
+                View v = rows.get(i);
+                int[] p = inWin(v);
+                float dv = targetRowTop - p[1];
+                if (Math.abs(dv) > 0.5f) {
+                    v.setTranslationY(v.getTranslationY() + dv);
+                    moved = true;
+                }
+            }
+            return moved || !rows.isEmpty();
+        } catch (Throwable t) {
+            AmLog.e(TAG, "applyMeasuredFallback FAILED", t);
+            return false;
+        }
+    }
+
 
     /** 2.0.1：OnePlus 13 这类 3168×1440 / 560dpi（横屏 905×411dp）机型，播放页 controls
      *  块高度按屏幕高度百分比（34.5%）算，比 1280 高 / 520dpi（853×394dp）的 K80U 多约 6dp，
@@ -2462,11 +2545,13 @@ public class LandscapeCore {
             View volume = null;
             for (int i = 0; i < all.size(); i++) {
                 View v = all.get(i);
-                if (v == null || v.getVisibility() != View.VISIBLE) continue;
+                if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) continue;
+                if (inPrewarmSubtree(v)) continue;
                 if (!"IosVolumeSliderView".equals(v.getClass().getSimpleName())) continue;
                 if (v.getWidth() <= 100 || v.getHeight() <= 0) continue;
                 int[] p = inWin(v);
                 if (p[0] < 0 || p[0] >= screenW / 2) continue;
+                if (p[1] <= -v.getHeight() || p[1] >= dec.getHeight()) continue;
                 volume = v;
                 break;
             }
@@ -2997,6 +3082,7 @@ public class LandscapeCore {
         sRightQueueRef = null;
         sMatPaneRef = null;
         sSpacingSig = 0;
+        sSpacingFallbackActive = false;
         sAppliedHostRef = null;
         sAppliedVolumeRef = null;
         sAppliedControlDy = Float.MIN_VALUE;
@@ -3511,22 +3597,20 @@ public class LandscapeCore {
             if (first != null && !attachedTo(first, root)) {
                 for (int i = 0; i < 4; i++) { sQBtnRefs[i] = null; sQBtnVis[i] = -1; sQBtnAlpha[i] = -1f; }
             }
+            // 2.1.3：只藏右下角两颗 ImageButton，绝不碰 translations_button。
+            // 那颗翻译按钮是原生 id，但外观由 AM++ 的 TabletTranslationButton 包装：
+            // 一旦被我们改成 INVISIBLE，AM++ 的 updateRightTools 会认为按钮不可见并
+            // close() 掉自己的样式；之后按钮要么不再重建，要么退回原生透明/离屏状态，
+            // 表现为退出队列后右侧「A/文」消失。队列面板本身盖住右半边，不需要藏它。
             int slot = 0;
-            if (sQBtnRefs[0] == null) {
-                View t = findByIdName(root, "translations_button");
-                if (t != null) {
-                    sQBtnVis[slot] = t.getVisibility();
-                    sQBtnRefs[slot] = new java.lang.ref.WeakReference<View>(t);
-                }
-                slot++;
-            } else {
-                slot = 1;
-                for (int i = 0; i < 4; i++) if (sQBtnRefs[i] != null) slot = Math.max(slot, i + 1);
-            }
+            for (int i = 0; i < 4; i++) if (sQBtnRefs[i] != null) slot = Math.max(slot, i + 1);
+            int transId = root.getResources().getIdentifier(
+                    "translations_button", "id", root.getContext().getPackageName());
             java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
             collectButtonsRaw(root, hits);
             for (int i = 0; i < hits.size() && slot < 4; i++) {
                 View b = hits.get(i);
+                if (b.getId() != 0 && b.getId() == transId) continue;
                 if (alreadySaved(b)) continue;
                 sQBtnVis[slot] = b.getVisibility();
                 sQBtnRefs[slot] = new java.lang.ref.WeakReference<View>(b);
@@ -4029,6 +4113,53 @@ public class LandscapeCore {
 
     /** 2.0.9：当前活跃 Fragment 树里有没有「视图仍挂在窗口上」的 PlayerMainFragment。
      *  设置/音频质量页是 NavHost 的另一个 destination，切过去后这里返回 false。 */
+
+    /** 2.1.1：歌词页里播放 sheet 本身就是收起态（state=4），但 PlayerLyricsViewFragment 仍挂在窗口上。
+     *  7.1.0 日志实录：歌词页横屏后 state=4、PlayerMainFragment 仍活跃（activePlayerPage 未变 false），
+     *  旧逻辑只认 state 3/6，7 秒后把用户误判成「已离开播放页」并 forcePortrait。 */
+    private static boolean hasAttachedLyricsFragment(Activity a) {
+        if (a == null) return false;
+        try {
+            return findAttachedLyricsIn(findActivityFragmentManager(a), 0);
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    private static boolean findAttachedLyricsIn(Object fm, int depth) {
+        if (fm == null || depth > 4) return false;
+        java.util.List<?> list = findFragmentList(fm);
+        if (list == null) return false;
+        for (Object f : list) {
+            if (f == null) continue;
+            try {
+                if (f.getClass().getName().contains("PlayerLyricsViewFragment")) {
+                    View v = fragViewOf(f);
+                    if (isLyricsViewVisible(v)) return true;
+                }
+                Method gm = childFmAccessor(f.getClass());
+                if (gm != null) {
+                    if (findAttachedLyricsIn(gm.invoke(f), depth + 1)) return true;
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        return false;
+    }
+
+    /** 2.1.2：裸退播放页回主页后，歌词 Fragment 仍可能留在视图树里（只是被收起的 sheet
+     *  挤到屏幕底边、被主页盖住）。只判断 attached 会把主页误认成歌词页，导致一直不回竖屏。
+     *  这里要求它真的在屏内占一大块：横屏歌词列约 70% 屏高，收起态只剩底部约 20%。 */
+    private static boolean isLyricsViewVisible(View v) {
+        if (v == null || !v.isAttachedToWindow() || !v.isShown()) return false;
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
+        android.graphics.Rect r = new android.graphics.Rect();
+        if (!v.getGlobalVisibleRect(r)) return false;
+        android.util.DisplayMetrics dm = v.getResources().getDisplayMetrics();
+        if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return false;
+        return r.height() >= dm.heightPixels * 0.35f && r.width() >= dm.widthPixels * 0.25f;
+    }
+
     private static boolean hasActivePlayerPage(Activity a) {
         if (a == null) return false;
         try {
@@ -8623,6 +8754,7 @@ public class LandscapeCore {
     private static float sLastGeomRow = Float.MIN_VALUE;
     private static float sLastGeomVolume = Float.MIN_VALUE;
     private static boolean sGeomMissLogged = false;
+    private static boolean sSpacingFallbackActive = false;
     private static java.lang.ref.WeakReference<View> sAppliedHostRef;
     private static java.lang.ref.WeakReference<View> sAppliedVolumeRef;
     private static float sAppliedControlDy = Float.MIN_VALUE;
@@ -8776,6 +8908,7 @@ public class LandscapeCore {
             sLastTickOrientation = nowOrientation;
             sOrientationChangedAtMs = nowMs;
             sSpacingSig = 0;
+            sSpacingFallbackActive = false;
             sRightQueueRef = null;
             sLastQueueStyleAtMs = 0L;
             sLastBottomShift = Float.MIN_VALUE;
@@ -8787,6 +8920,15 @@ public class LandscapeCore {
             AmLog.i(TAG, "state=" + readState + " want=" + sWant + " mode=" + mode());
             sLastLoggedState = readState;
         }
+        // 2.1.1：歌词页的播放 sheet 是收起态 state=4，但歌词 Fragment 仍挂窗，属于播放页内。
+        boolean lyricsPage = readState == SHEET_COLLAPSED && hasAttachedLyricsFragment(activity);
+        boolean inPlayer = isPlayerState(readState) || lyricsPage;
+        boolean playerCtx = playerPage || lyricsPage;
+        if (lyricsPage != sLastLyricsPageActive) {
+            sLastLyricsPageActive = lyricsPage;
+            if (lyricsPage) AmLog.i(TAG, "tick: state=4 lyrics page visible -> in player");
+            else AmLog.i(TAG, "tick: lyrics page no longer visible -> left lyrics page");
+        }
         if (readState < 0) {
             // 2.0.1：未知态（退横屏/回主页时 sSheetKnown 被清掉、getState 又不可用）以前直接 return，
             // sGrace 永远清不掉 → 之后每个 tick 都越过门控跑重活，而且 detachFreezeGate 恒真，
@@ -8797,7 +8939,7 @@ public class LandscapeCore {
             }
             return;
         }
-        if (playerPage && !settling && !menuNow && mode() && readState == SHEET_EXPANDED
+        if (playerCtx && !settling && !menuNow && mode() && inPlayer
                 && nowMs - sArtPatrolAt > 900) {
             sArtPatrolAt = nowMs;
             ipqPatrolArtwork(activity);
@@ -8805,7 +8947,7 @@ public class LandscapeCore {
         // 1.6.47：面板没开的时候，横屏里右栏露出 AM 原生队列是"pane 残留"。
         // 触发路径很固定：切后台 -> 我们按裸退流程转竖屏 -> 再转回横屏，AM 把上次的 QUEUE 选择恢复了。
         // 这里做一次有节制的纠正：1.2s 一次，最多 4 次，回到 SONG 就清零。
-        if (playerPage && !settling && mode() && sWant && !sIpqOn && isPlayerState(readState)) {
+        if (playerCtx && !settling && mode() && sWant && !sIpqOn && inPlayer) {
             if (nowMs - sPaneGuardAt > 1200L) {
                 sPaneGuardAt = nowMs;
                 String pane = null;
@@ -8826,7 +8968,7 @@ public class LandscapeCore {
             }
         }
         if (sHoldUntilMs > nowMs && mode() && sWant) {
-            if (playerPage && !menuNow && isPlayerState(readState)) {
+            if (playerCtx && !menuNow && inPlayer) {
                 uiTweak(activity);
                 queueTweak(activity);
             }
@@ -8838,7 +8980,7 @@ public class LandscapeCore {
         }
         if (sGrace) {
             long graceAge = SystemClock.uptimeMillis() - sGraceAtMs;
-            if (isPlayerState(readState) && playerPage) {
+            if (inPlayer && playerCtx) {
                 sGrace = false;
                 sOutStreak = 0;
                 AmLog.i(TAG, "resume -> still in player, keep landscape");
@@ -8861,7 +9003,7 @@ public class LandscapeCore {
             sGrace = false;
             AmLog.i(TAG, "resume -> no player page (state=" + readState + ")");
         }
-        if (isPlayerState(readState) && playerPage) {
+        if (inPlayer && playerCtx) {
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
             if (!sFrameWatching) startFrameWatch();
@@ -8890,7 +9032,7 @@ public class LandscapeCore {
         // 结果用户点三点菜单的瞬间整屏带菜单一起翻成横屏，观感像 bug。
         // 现在改由本函数在 tick 里拿到 Activity（ActivityThread）后自己转，
         // 万一菜单先出现，就等菜单关掉再转。
-        if (playerPage && isPlayerState(readState) && mode && sArmed && !menuOpenNow()) {
+        if (playerCtx && inPlayer && mode && sArmed && !menuOpenNow()) {
             sOutStreak = 0;
             if (!sWant) {
                 AmLog.i(TAG, "enter player -> landscape");
@@ -8909,7 +9051,7 @@ public class LandscapeCore {
         // 1.5.2：这里必须用 isPlayerState。旧代码写 readState == LANDSCAPE(=6)，
         // state 3（展开）会一路走到 sOutStreak++，日志实录「out of player streak=5 state=3」
         // —— 人在播放页里被判成已离开，接着 scheduleLeave + 回竖屏。
-        if (isPlayerState(readState) || readState == 2 || readState == 1) {
+        if (inPlayer || readState == 2 || readState == 1) {
             return;
         }
         sOutStreak++;
@@ -8978,8 +9120,9 @@ public class LandscapeCore {
                 } catch (Throwable t) {
                     return;
                 }
-                if (isPlayerState(st) || st < 0) {
-                    AmLog.i(TAG, "leave canceled: still in player (state=" + st + ")");
+                boolean lyricsSt = st == SHEET_COLLAPSED && hasAttachedLyricsFragment(a);
+                if (isPlayerState(st) || lyricsSt || st < 0) {
+                    AmLog.i(TAG, "leave canceled: still in player (state=" + st + (lyricsSt ? " lyrics" : "") + ")");
                     return;
                 }
                 // state 1/2 是 DRAGGING/SETTLING，说明收起动画还在走，等它停下再转，避免旋转和动画抢帧
@@ -9045,6 +9188,7 @@ public class LandscapeCore {
             return;
         }
         if (isPlayerState(st) || st < 0) return;
+        if (st == SHEET_COLLAPSED && hasAttachedLyricsFragment(a)) return;
         scheduleLeave(st);
     }
 
@@ -9856,6 +10000,7 @@ public class LandscapeCore {
             AmLog.i(TAG, "row item prepared: " + callMethod.getClass().getName());
             hookClick(view, obj);
             hookRowAttach(view, obj, 0);
+            startGlassRowWatch(obj);
             // 插入后强制列表重新量一次，避免行高按旧数据算（冷启动时最后一行被裁切就是这个原因）
             final View sheetView = view;
             new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -10016,11 +10161,113 @@ public class LandscapeCore {
         try {
             if (sRowItem == null || sSheetFrag == null) return;
             View root = sMenuRootRef == null ? null : sMenuRootRef.get();
-            if (root == null) return;
-            View row = findRowItem(root);
-            if (row != null) attachRowClick(row, sSheetFrag);
+            if (root != null) {
+                View row = findRowItem(root);
+                if (row != null) attachRowClick(row, sSheetFrag);
+            }
+            View glassRow = findGlassRowItem();
+            if (glassRow != null) attachGlassRowClick(glassRow, sSheetFrag);
         } catch (Throwable ignored) {
         }
+    }
+
+    // 2.1.5：AM++ 媒体增强插件开启「液态玻璃界面」后，会把原生 ActionSheet 列表整个隐藏，
+    // 用自己重建的 ScrollView 行（IosPlayerMoreMenuView）来展示同一份数据源。它读到我们注入的
+    // 合成行后虽然会显示「横屏模式」，但点击走的是它自己的原生分发器（按位置索引原生命令表），
+    // 合成行不在命令表里所以不会触发 toggle；而且模板拷贝可能把 enabled 也抄成 false，导致行置灰。
+    // 这里单独盯住可见的玻璃菜单行，直接把点击重挂到我们的 toggle 上。
+    private static final java.util.Map<View, Boolean> sGlassClickRows =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<View, Boolean>());
+    private static Object sGlassWatchFrag;
+    private static boolean sGlassWatchRunning;
+
+    private static void startGlassRowWatch(final Object obj) {
+        sGlassWatchFrag = obj;
+        if (sGlassWatchRunning) return;
+        sGlassWatchRunning = true;
+        final Handler handler = new Handler(Looper.getMainLooper());
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!menuOpenNow() || sRowItem == null || sSheetFrag == null || sSheetFrag != sGlassWatchFrag) {
+                        sGlassWatchRunning = false;
+                        return;
+                    }
+                    View glassRow = findGlassRowItem();
+                    if (glassRow != null) attachGlassRowClick(glassRow, sGlassWatchFrag);
+                } catch (Throwable ignored) {
+                }
+                handler.postDelayed(this, 120L);
+            }
+        });
+    }
+
+    private static void attachGlassRowClick(final View row, final Object obj) {
+        if (row == null || obj == null) return;
+        if (sGlassClickRows.containsKey(row)) return;
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    toggle(obj, v.getContext());
+                } catch (Throwable t) {
+                    AmLog.e(TAG, "glass row click FAILED", t);
+                }
+            }
+        });
+        sGlassClickRows.put(row, Boolean.TRUE);
+        try {
+            // 玻璃菜单里的行是媒体插件自建的 ImageView，同样换成 AMLand 自绘的横屏图标；
+            // 它自带的 imageTintList 会按菜单墨色给这张白色位图着色，亮/暗菜单都能匹配。
+            paintRowIcon(row);
+        } catch (Throwable ignored) {
+        }
+        AmLog.i(TAG, "glass row click attached " + row.getClass().getName()
+                + " " + row.getWidth() + "x" + row.getHeight());
+    }
+
+    /** 在菜单窗口的 decor 里找当前可见的玻璃菜单行：标题命中 ROW_TITLE，往上最近的 clickable 容器就是行根。 */
+    private static View findGlassRowItem() {
+        try {
+            // ActionSheet 是独立 Dialog 窗口，玻璃菜单被挂在该 Dialog 的 decor content 里；
+            // 先取菜单根所在窗口，不能只看 Activity 的 decor（拿不到 Dialog 里的视图）。
+            View sheet = sMenuRootRef == null ? null : sMenuRootRef.get();
+            View root = sheet != null ? sheet.getRootView() : null;
+            if (root == null) {
+                Activity a = sActivity;
+                root = a != null ? a.getWindow().getDecorView() : null;
+            }
+            if (root == null) return null;
+            return findVisibleRow(root);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static View findVisibleRow(View v) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return null;
+        if (v instanceof TextView) {
+            CharSequence text = ((TextView) v).getText();
+            if (text != null && text.toString().contains(ROW_TITLE) && v.isShown()) {
+                View cur = v;
+                for (int depth = 0; depth < 7 && cur != null; depth++) {
+                    if (cur != v && cur.hasOnClickListeners() && cur.isClickable()) return cur;
+                    android.view.ViewParent parent = cur.getParent();
+                    if (!(parent instanceof View)) break;
+                    cur = (View) parent;
+                }
+            }
+            return null;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = findVisibleRow(g.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     /** 1.2.13：不只依赖传进来的 obj，遍历 support/native FragmentManager 把 ActionSheet 真正关掉。 */
@@ -10188,6 +10435,28 @@ public class LandscapeCore {
         // 标题/副标题改回我们自己的
         try { XposedHelpers.callMethod(item, "setTitle", new Object[]{ROW_TITLE}); } catch (Throwable ignored) { }
         try { XposedHelpers.callMethod(item, "setSubTitle", new Object[]{mode() ? "已开启" : "已关闭"}); } catch (Throwable ignored) { }
+        // 2.1.5：同步模板时 enabled 可能被模板值覆盖成 false，原生菜单靠我们覆盖点击看不出来，
+        // 但第三方（如液态玻璃菜单）按 isEnabled() 决定是否可点/是否置灰，必须强制保持可用。
+        try { XposedHelpers.callMethod(item, "setEnabled", new Object[]{Boolean.TRUE}); } catch (Throwable ignored) { }
+        for (Class<?> c = itemClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField("enabled");
+                f.setAccessible(true);
+                f.setBoolean(item, true);
+                break;
+            } catch (Throwable ignored) {
+            }
+        }
+        try { XposedHelpers.callMethod(item, "setShowCheckmark", new Object[]{Boolean.FALSE}); } catch (Throwable ignored) { }
+        for (Class<?> c = itemClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField("showCheckMark");
+                f.setAccessible(true);
+                f.setBoolean(item, false);
+                break;
+            } catch (Throwable ignored) {
+            }
+        }
         // 图标换成横屏图标（抄来的是模板行的图标）
         if (icon != null) {
             for (Class<?> c = itemClass; c != null && c != Object.class; c = c.getSuperclass()) {
