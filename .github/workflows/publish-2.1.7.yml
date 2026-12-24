@@ -1,0 +1,71 @@
+name: publish-2.1.7
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-2.1.7.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-release') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply AMLand 2.1.7 source
+        run: |
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/38M6F7fL9X" -o /tmp/amland-2.1.7-source.zip
+          echo "8febc3c1cfae76ff8f7392f10f7f2c62e1ab8a67cd50330d767abc9d356d4b45  /tmp/amland-2.1.7-source.zip" | sha256sum -c -
+          rm -rf /tmp/amland-2.1.7-source
+          mkdir -p /tmp/amland-2.1.7-source
+          unzip -q /tmp/amland-2.1.7-source.zip -d /tmp/amland-2.1.7-source
+          cp -a /tmp/amland-2.1.7-source/. .
+
+      - name: Commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin.json CHANGELOG.md src
+          git commit -m "release: AMLand 2.1.7 source [skip-release]" || true
+          git push origin HEAD:main || true
+
+      - name: Download prebuilt plugin
+        run: |
+          mkdir -p dist
+          curl -L --fail --retry 3 "https://aka.doubaocdn.com/s/ZzmZMVVqXU" -o dist/amland-2.1.7.zip
+          echo "0d802bf02112c6116b9f8394ad535ab8798d4cd5c72c91ef6491139daa7c906a  dist/amland-2.1.7.zip" | sha256sum -c -
+          test -s dist/amland-2.1.7.zip
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1.7
+          name: AMLand 2.1.7
+          target_commitish: main
+          draft: false
+          prerelease: false
+          body: |
+            AMLand 2.1.7 —— 修复 MV 封面页横屏队列无圆角面板、旋转黑幕残留，并带上 2.1.1～2.1.6 的全部修复。已验证组合：Apple Music 7.1.0 (1635) + AM++ 1.7.5，K80U 真机回归无 FATAL。
+
+            ## 2.1.7 修复
+
+            - **MV 视频封面页横屏开队列无圆角面板**：7.1.0 上歌词/播放页状态不可读时 `readState=-1`，此前 `tick` 会跳过队列点击代理和面板挂载。现在横屏/转场期间每个 tick 都运行，并按真机验证的宿主资源组合精准识别 MV 页：`id/artwork_container` 下 `video_surface` 可见 + `enter_full_screen` 可见 + `artwork_image` 不可见（动态封面会隐藏 `enter_full_screen`，避免误判），仅对 MV 页启用 `state=-1` 兜底。
+            - **旋转黑幕未撤除导致全屏黑屏**：已横屏（如 MV 全屏页）不再铺黑幕/封面遮罩；自由窗口/小窗（多窗口）直接跳过黑幕与遮罩；旧窗口黑幕 1.8 秒超时自动撤除；恢复 `sCurtains` 登记与 `clearAllCurtains()` 兜底，并补齐 removed/timeout 日志。
+            - 同步包含 2.1.1～2.1.6：修复歌词页横屏约 10 秒误退竖屏、歌词页开队列无圆角面板、横屏歌词页开关队列后翻译按钮消失、重进横屏时音量条偶发压在随机/循环按钮上，以及另一款 AM++ 插件更新液态玻璃更多菜单后的横屏入口点击无响应/图标异常。
+
+            ## 已知遗留
+
+            - 小窗/自由窗口黑屏：2.1.7 已对多窗口跳过转场黑幕与遮罩，开发机无法复现小窗黑屏路径，待反馈者真机复测确认。
+            - 动态封面/MV 概率性静止不播、竖屏 MV 视频框外灰边：判断为宿主视频首次绑定/重建竞态，本版未处理，留待下一版本单独处理。
+            - 音量条与随机/循环按钮重叠：2.1.4 已按真实几何兜底修复，待反馈者复测确认。
+
+            ## 安装
+
+            下载 `amland-2.1.7.zip`，不要解压；AM++ →「插件」→ 右上角 `+` → 导入该 zip → 启用 → 重启 Apple Music。
+          files: dist/amland-2.1.7.zip
