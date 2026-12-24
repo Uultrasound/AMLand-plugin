@@ -1,3 +1,10 @@
+## 2.1.7
+
+- 修复 MV 视频封面页横屏打开队列没有圆角面板/点击无响应：7.1.0 上 `BottomSheetBehavior#getState` 不可用，MV 页 `readState` 恒为 -1；此前 `tick` 在状态未知时提前 return，跳过队列点击代理与 `queueTweak`，且 `sSheetKnown=false` 的低频门控会拦掉横屏会话期间的 tick。现在保证横屏/转场期间每个 tick 都运行，并且只对宿主标记为 MV 的页面启用 state=-1 兜底：按真机层级验证过的资源组合判定——`id/artwork_container` 下 `id/video_surface` 可见 + `id/enter_full_screen` 可见 + `id/artwork_image` 不可见（动态封面也会占用 `video_surface`，但宿主会隐藏 `enter_full_screen`，所以三件套可区分 MV 和动态封面）；同时保留 `PlayerMainFragment.M` 为 `MusicVideo`/`UploadedVideo` 作为后备，不再把所有 `PlayerMainFragment` 挂窗的 state=-1 页面一概按播放页内处理。
+- 修复旋转黑幕偶发未撤除导致全屏黑屏：当前窗口已经是横屏（如 MV 全屏页）时不再铺转场黑幕/封面遮罩，因为此时 `setRequestedOrientation` 不会重建 Activity，黑幕没有人撤；自由窗口/小窗（多窗口）直接跳过黑幕与遮罩；旧窗口黑幕增加 1.8 秒超时兜底自动移除。
+- 恢复 1.3.4 的黑幕登记兜底：所有铺过的黑幕登记到 `sCurtains`，非旋转重建的 onStop/onDestroy、回前台且无转场、tick 发现已不在横屏/转场时统一 `clearAllCurtains()`；旋转重建时只丢旧窗口引用不碰旧 ViewGroup。
+- 黑幕清理路径补充日志：`old black curtain timeout removed`、`old black curtain removed`、`black curtain removed`、`curtain removed (clearAllCurtains)`、`rotation curtain skipped (...)`，便于后续日志定位。
+
 ## 2.1.6
 
 - 修复 2.1.5 在液态玻璃菜单里「横屏模式」入口仍显示媒体插件读到的模板图标（投屏/全屏图标）：玻璃菜单行挂上点击后同步调用 `paintRowIcon`，换回 AMLand 自绘的横屏图标，并沿用该行自带的墨色 tint 适配亮/暗菜单。

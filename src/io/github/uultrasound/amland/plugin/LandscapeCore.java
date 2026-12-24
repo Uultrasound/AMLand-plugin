@@ -90,6 +90,7 @@ public class LandscapeCore {
     /** 2.0.9：当前活跃 Fragment 树上是否存在已挂窗的 PlayerMainFragment。 */
     private static boolean sLastPlayerPageActive = true;
     private static boolean sLastLyricsPageActive = false;
+    private static boolean sLastUnknownPlayerPage = false;
     private static boolean sWant = false;
     private static boolean sAppliedLandscape = false;
     // 1.2.9：旋转前抓一张旧窗口快照，新 Activity 首帧先盖上去，避免 AM 灰底/背景空窗露出来。
@@ -115,6 +116,9 @@ public class LandscapeCore {
     private static WeakReference<View> sOldFreezeRef = new WeakReference<>(null);
     /** 1.2.25：转屏前的纯黑幕布；旧窗口 snapshot 是黑的，MIUI 缩成卡片也不会露出播放页/菜单。 */
     private static WeakReference<View> sOldBlackCurtainRef = new WeakReference<>(null);
+    /** 2.1.7：恢复 1.3.4 的黑幕登记表——所有铺过的黑幕（旧窗口黑幕 + 新窗口遮罩）都登记，
+     *  退场/回后台/销毁/无转场时由 clearAllCurtains() 一次性摘干净，避免某个分支漏摘留黑。 */
+    private static final java.util.ArrayList<WeakReference<View>> sCurtains = new java.util.ArrayList<>();
     /* 1.5.0：横屏队列的磨砂玻璃材质（当前封面模糊 + 压暗）缓存。 */
     private static android.graphics.drawable.Drawable.ConstantState sFrostState;
     private static String sFrostStateKey = "";
@@ -740,6 +744,11 @@ public class LandscapeCore {
                         // onCreate 时如果系统配置还没切到横屏，onResume 再兜一次遮罩。
                         LandscapeCore.maybeAttachRotationSnapshot(activity);
                         LandscapeCore.maybeAttachRotationCover(activity);
+                        // 2.1.7：1.4.0 风格的兜底——没有转场在进行时，回前台把残留黑幕收干净。
+                        if (!LandscapeCore.sWant && !LandscapeCore.sAppliedLandscape
+                                && !LandscapeCore.sRotationCoverArmed && !LandscapeCore.sRestoring) {
+                            LandscapeCore.clearAllCurtains();
+                        }
         } catch (Throwable ignored) {
         }
     }
@@ -816,6 +825,7 @@ public class LandscapeCore {
                         }
 
                         public void onActivityDestroyed(Activity a) {
+                            LandscapeCore.handleActivityDestroyed(a);
                         }
                     });
                     AmLog.i(TAG, "activity lifecycle via Application callbacks");
@@ -918,6 +928,14 @@ public class LandscapeCore {
                             z = false;
                         }
                         LandscapeCore.sInFg = false;
+                        if (!z) {
+                            // 2.1.7：恢复 1.3.4 兜底——真正离开（非旋转重建）时把登记过的黑幕全部撤掉，
+                            // 避免回前台时顶着一层黑幕。
+                            try {
+                                LandscapeCore.clearAllCurtains();
+                            } catch (Throwable ignoreCurtain) {
+                            }
+                        }
                         long uptimeMillis = SystemClock.uptimeMillis() - LandscapeCore.sLandscapeAtMs;
                         if (!z && uptimeMillis >= 2000) {
                             // 划到后台（进程还没死）：屏幕保持横屏，不转竖屏、关开关留到回前台再判。
@@ -4158,6 +4176,111 @@ public class LandscapeCore {
         android.util.DisplayMetrics dm = v.getResources().getDisplayMetrics();
         if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return false;
         return r.height() >= dm.heightPixels * 0.35f && r.width() >= dm.widthPixels * 0.25f;
+    }
+
+    private static Object activePlayerMainFragment(Activity a) {
+        if (a == null) return null;
+        try {
+            Object fm = findActivityFragmentManager(a);
+            Object p = findPlayerMainFragment(fm, 0);
+            if (p == null) return null;
+            View v = fragViewOf(p);
+            return v != null && v.isAttachedToWindow() ? p : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 2.1.7：宿主 MV（MusicVideo）播放页标记。
+     *  7.1.0 反编译依据：music_player.xml 里的 TextureView `id/video_surface`（0x7f0a0b4c，
+     *  transitionName `player_video_surface_transition_name`）同时被动态封面（EditorialVideo
+     *  DETAIL_SQUARE -> txf.h）占用，不能只看资源名；真正区分 MV 的是宿主模型：
+     *  l6d.b(p9d) 在 MEDIA_ITEM_TYPE=2 时构造 com.apple.android.music.model.MusicVideo
+     *  （类型 6 为 UploadedVideo，继承 MusicVideo），由 PlayerMainFragment.M 持有。
+     *  这里只对「PlayerMainFragment 当前播放项是 MusicVideo/UploadedVideo」的页面启用
+     *  state=-1 播放页兜底，不再把所有 state=-1 的 PlayerMainFragment 都当成在播放页。 */
+    private static String sLastMvUiProbe = "";
+
+    private static boolean viewOnScreen(View v) {
+        if (v == null) return false;
+        if (v.getVisibility() != View.VISIBLE) return false;
+        if (!v.isAttachedToWindow()) return false;
+        return v.getWidth() > 0 && v.getHeight() > 0 && v.isShown();
+    }
+
+    private static String mvPlaybackMarker(Activity a) {
+        // 2.1.7：真机抓到的 MV 播放页资源层级标记（music_player.xml）：
+        //   id/artwork_container 里 video_surface(VISIBLE 704x396/1124x632)
+        //   + enter_full_screen(VISIBLE 130x130)
+        //   + artwork_image(INVISIBLE)。
+        // 动态封面也会占用 video_surface，但宿主 PlayerSongViewFragment 在播放 EditorialVideo
+        // 动态封面时会隐藏 enter_full_screen；所以三件套才是 MV 页的稳定界面标记。
+        String uiProbe = "";
+        try {
+            View root = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            View art = findByIdName(root, "artwork_container");
+            View scope = art != null ? art : root;
+            View vs = findByIdName(scope, "video_surface");
+            View fs = findByIdName(scope, "enter_full_screen");
+            View img = findByIdName(scope, "artwork_image");
+            boolean vsVis = viewOnScreen(vs);
+            boolean fsVis = viewOnScreen(fs);
+            boolean imgVis = img != null && img.getVisibility() == View.VISIBLE;
+            uiProbe = "art=" + (art != null ? "1" : "0")
+                    + " vs=" + (vs == null ? "null" : (vsVis ? "V" : "H"))
+                    + " fs=" + (fs == null ? "null" : (fsVis ? "V" : "H"))
+                    + " img=" + (img == null ? "null" : (imgVis ? "V" : "H"));
+            if (vsVis && fsVis && !imgVis) {
+                if (!uiProbe.equals(sLastMvUiProbe)) {
+                    sLastMvUiProbe = uiProbe;
+                    AmLog.i(TAG, "mv probe: " + uiProbe + " -> MV UI marker");
+                }
+                return "ui:video_surface+enter_full_screen";
+            }
+        } catch (Throwable ignoreUi) {
+        }
+        if (!uiProbe.equals(sLastMvUiProbe)) {
+            sLastMvUiProbe = uiProbe;
+            AmLog.i(TAG, "mv probe: " + uiProbe + " (UI marker not matched)");
+        }
+        // 备用：宿主播放模型标记（PlayerMainFragment.M 为 MusicVideo/UploadedVideo）。
+        // 真机上该字段有时还是 Song/尚未更新，所以只做后备。
+        Object p = activePlayerMainFragment(a);
+        if (p == null) return null;
+        try {
+            Object item = null;
+            for (Class<?> c = p.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField("M");
+                    f.setAccessible(true);
+                    item = f.get(p);
+                    break;
+                } catch (NoSuchFieldException ignore) {
+                }
+            }
+            if (item == null) {
+                for (Class<?> c = p.getClass(); c != null && c != Object.class && item == null; c = c.getSuperclass()) {
+                    for (Field f : c.getDeclaredFields()) {
+                        String tn = f.getType().getName();
+                        if (tn.endsWith(".PlaybackItem") || tn.endsWith(".BasePlaybackItem")) {
+                            try {
+                                f.setAccessible(true);
+                                Object v = f.get(p);
+                                if (v != null) { item = v; break; }
+                            } catch (Throwable ignore) {
+                            }
+                        }
+                    }
+                }
+            }
+            if (item == null) return null;
+            for (Class<?> c = item.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                String n = c.getName();
+                if (n.endsWith(".MusicVideo") || n.endsWith(".UploadedVideo")) return "model:" + n;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static boolean hasActivePlayerPage(Activity a) {
@@ -8833,6 +8956,10 @@ public class LandscapeCore {
     private static int sUnknownTickSkip = 0;
 
     private static boolean tickNeedsHeavyWork(Activity activity, long nowMs) {
+        // 2.1.7：横屏会话/转场/黑幕未撤期间，即使 sSheetKnown=false（MV 视频封面页 7.1.0 上
+        // onSheetCall 可能一次都不来）也必须每个 tick 都跑：否则 state=-1 的播放页永远装不上
+        // 队列点击代理和圆角面板，转场中的轮询/黑幕也收不到尾。
+        if (sWant || mode() || sAppliedLandscape || sEntering || sReturnTransition || sRestoring) return true;
         if (!sSheetKnown) {
             // 2.0.1：冷启动停在主页、从没打开过播放页时，onSheetCall 一次都不来，sSheetKnown 永远是 false。
             // 旧写法这里直接 return true → 主页每 1.5s 照样全树扫描（findBehavior→scanBehavior、walkFm
@@ -8842,7 +8969,6 @@ public class LandscapeCore {
             return true;
         }
         if (isPlayerState(sSheetState)) return true;
-        if (sWant || mode() || sAppliedLandscape || sEntering || sReturnTransition || sRestoring) return true;
         if (sGrace || sHoldUntilMs > nowMs || sFrameWatching || sIpqOn) return true;
         try {
             if (activity.getRequestedOrientation() == LANDSCAPE) return true;
@@ -8872,6 +8998,16 @@ public class LandscapeCore {
         }
         logCfgOnce(activity);
         ensureDebugReceiver();
+        try {
+            // 2.1.7：1.3.4 风格的 tick 兜底——已经不在横屏/转场，黑幕不该还在。
+            // 正在旋转重建的窗口不要碰（等它自己销毁）。
+            if (!sWant && !sAppliedLandscape && !sRotationCoverArmed && !sRestoring
+                    && !activity.isChangingConfigurations() && !activity.isFinishing()
+                    && hasLiveRegisteredCurtains()) {
+                clearAllCurtains();
+            }
+        } catch (Throwable ignoreCurtainTick) {
+        }
         long nowMs = SystemClock.uptimeMillis();
         // 2.0.1：主页零重活。tick 每 1.5s 一跳，但只有播放页 sheet 可能展开（或横屏/转场/预热/毛玻璃还挂着）
         // 时才需要扫描；停在主页/列表页时直接返回，不再每 tick 跑 watchFragments / maybeRefreshFrosted /
@@ -8922,14 +9058,33 @@ public class LandscapeCore {
         }
         // 2.1.1：歌词页的播放 sheet 是收起态 state=4，但歌词 Fragment 仍挂窗，属于播放页内。
         boolean lyricsPage = readState == SHEET_COLLAPSED && hasAttachedLyricsFragment(activity);
-        boolean inPlayer = isPlayerState(readState) || lyricsPage;
+        // 2.1.7：MV 视频封面页在 7.1.0 上 BottomSheetBehavior#getState 不可用，readState 恒为 -1，
+        // 但 PlayerMainFragment 仍挂窗（日志 15:10:20 tick: activePlayerPage=true）。以前这里直接
+        // return，下面的 uiTweak/queueTweak 全被跳过，横屏开队列既没代理也没圆角面板。
+        // 只在宿主明确标记为 MV（PlayerMainFragment.M 为 MusicVideo/UploadedVideo）时按播放页内兜底，
+        // 不再无条件把 state=-1 + PlayerMainFragment 都放进来。
+        String mvMarker = (readState < 0 && playerPage) ? mvPlaybackMarker(activity) : null;
+        boolean unknownPlayerPage = mvMarker != null;
+        boolean inPlayer = isPlayerState(readState) || lyricsPage || unknownPlayerPage;
         boolean playerCtx = playerPage || lyricsPage;
         if (lyricsPage != sLastLyricsPageActive) {
             sLastLyricsPageActive = lyricsPage;
             if (lyricsPage) AmLog.i(TAG, "tick: state=4 lyrics page visible -> in player");
             else AmLog.i(TAG, "tick: lyrics page no longer visible -> left lyrics page");
         }
-        if (readState < 0) {
+        if (unknownPlayerPage != sLastUnknownPlayerPage) {
+            sLastUnknownPlayerPage = unknownPlayerPage;
+            if (unknownPlayerPage) {
+                View decMv = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
+                View vsMv = findByIdName(decMv, "video_surface");
+                AmLog.i(TAG, "tick: state=-1 MV marker=" + mvMarker
+                        + " video_surface=" + (vsMv != null ? "1" : "0")
+                        + " -> in player (queue proxy enabled)");
+            } else if (readState < 0) {
+                AmLog.i(TAG, "tick: state=-1 non-MV player page -> keep old behavior");
+            }
+        }
+        if (readState < 0 && !unknownPlayerPage) {
             // 2.0.1：未知态（退横屏/回主页时 sSheetKnown 被清掉、getState 又不可用）以前直接 return，
             // sGrace 永远清不掉 → 之后每个 tick 都越过门控跑重活，而且 detachFreezeGate 恒真，
             // 主页每个 ViewGroup 脱窗都做快照+反射重派 → 「退出重进又卡」（16:58 日志实录）。
@@ -9282,16 +9437,154 @@ public class LandscapeCore {
         }, 300L);
     }
 
+    private static boolean isMultiWindowMode(final Activity a) {
+        if (a == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 24
+                    && (a.isInMultiWindowMode() || a.isInPictureInPictureMode())) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** 2.1.7：当前窗口已经是横屏（配置或实际窗口宽高）时不需要再铺转场黑幕。
+     *  15:41:28 日志里 old black curtain added 3168x1440 后没有任何重建，黑幕就永久留在原地。 */
+    private static boolean isAlreadyLandscapeNow(final Activity a) {
+        if (a == null) return false;
+        try {
+            if (a.getResources().getConfiguration().orientation
+                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            View d = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            return d != null && d.getWidth() > d.getHeight() + 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 旧窗口黑幕的兜底寿命：正常转屏重建在 300ms+两帧后就开始，1.8s 足够；
+     *  系统/自由窗口没触发重建时到点必须自己撤，不能把用户锁在黑屏里。 */
+    private static final long OLD_CURTAIN_TIMEOUT_MS = 1800L;
+    private static int sOldCurtainSeq = 0;
+
+    private static void registerCurtain(View v) {
+        if (v == null) return;
+        synchronized (sCurtains) {
+            for (int i = sCurtains.size() - 1; i >= 0; i--) {
+                if (sCurtains.get(i).get() == null) sCurtains.remove(i);
+            }
+            sCurtains.add(new WeakReference<View>(v));
+        }
+    }
+
+    private static boolean hasLiveRegisteredCurtains() {
+        synchronized (sCurtains) {
+            for (int i = sCurtains.size() - 1; i >= 0; i--) {
+                View v = sCurtains.get(i).get();
+                if (v == null) {
+                    sCurtains.remove(i);
+                } else if (v.getParent() instanceof ViewGroup) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void dropCurtainsOf(Activity owner) {
+        if (owner == null) return;
+        synchronized (sCurtains) {
+            java.util.Iterator<WeakReference<View>> it = sCurtains.iterator();
+            View decor = null;
+            try {
+                decor = owner.getWindow() == null ? null : owner.getWindow().getDecorView();
+            } catch (Throwable ignored) {
+            }
+            while (it.hasNext()) {
+                View v = it.next().get();
+                if (v == null) {
+                    it.remove();
+                    continue;
+                }
+                try {
+                    if (v.getContext() == owner || (decor != null && v.getRootView() == decor)) {
+                        it.remove();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void handleActivityDestroyed(Activity activity) {
+        if (activity == null) return;
+        boolean changing = false;
+        try {
+            changing = activity.isChangingConfigurations();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (changing) {
+                // 旋转重建：旧窗口整体要销毁，只丢属于它的引用，绝不碰它的 ViewGroup。
+                dropCurtainsOf(activity);
+            } else {
+                clearAllCurtains();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void clearAllCurtains() {
+        synchronized (sCurtains) {
+            for (WeakReference<View> ref : sCurtains) {
+                final View v = ref.get();
+                if (v == null) continue;
+                try {
+                    // 不在生命周期回调里直接改 ViewGroup 的子视图数组：挪到下一轮主线程消息。
+                    new Handler(Looper.getMainLooper()).post(new Runnable() {
+                        public void run() {
+                            try {
+                                if (!v.isAttachedToWindow()) return;
+                                ViewParent parent = v.getParent();
+                                if (parent instanceof ViewGroup) {
+                                    ((ViewGroup) parent).removeView(v);
+                                    AmLog.i(TAG, "curtain removed (clearAllCurtains)");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            sCurtains.clear();
+        }
+        sRotationCoverOverlayRef = new WeakReference<View>(null);
+        sOldBlackCurtainRef = new WeakReference<View>(null);
+        sRotationOverlayRef = new WeakReference<View>(null);
+        sOldFreezeRef = new WeakReference<View>(null);
+        sRotationCoverArmed = false;
+        sRotationCoverAtMs = 0L;
+        sReturnTransition = false;
+        sOldCurtainSeq++;
+    }
+
     /** 1.2.25：转之前先在旧 Activity 上铺纯黑，让系统 old-window snapshot 和卡片都是黑的。 */
     private static boolean showOldBlackCurtain(final Activity a) {
         if (sCurtainOff) return false; // 1.5.0：黑幕停用。它就是视频里那块黑屏
         if (a == null || a.isFinishing()) return false;
+        if (isMultiWindowMode(a)) {
+            AmLog.i(TAG, "old black curtain skipped (multi-window)");
+            return false;
+        }
         try {
             View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
             if (!(decor instanceof ViewGroup)) return false;
             View old = sOldBlackCurtainRef.get();
             if (old != null && old.getParent() == decor) return true;
-            android.widget.FrameLayout curtain = new android.widget.FrameLayout(a);
+            final android.widget.FrameLayout curtain = new android.widget.FrameLayout(a);
             curtain.setBackgroundColor(0xFF000000);
             curtain.setClickable(true);
             curtain.setFocusable(false);
@@ -9299,7 +9592,24 @@ public class LandscapeCore {
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT));
             sOldBlackCurtainRef = new WeakReference<View>(curtain);
+            registerCurtain(curtain);
+            final int seq = ++sOldCurtainSeq;
             AmLog.i(TAG, "old black curtain added " + decor.getWidth() + "x" + decor.getHeight());
+            decor.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        View cur = sOldBlackCurtainRef.get();
+                        if (cur != curtain || seq != sOldCurtainSeq) return;
+                        if (cur.getParent() instanceof ViewGroup) {
+                            ((ViewGroup) cur.getParent()).removeView(cur);
+                            AmLog.i(TAG, "old black curtain timeout removed");
+                        }
+                        sOldBlackCurtainRef = new WeakReference<View>(null);
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "old black curtain timeout remove FAILED", t);
+                    }
+                }
+            }, OLD_CURTAIN_TIMEOUT_MS);
             return true;
         } catch (Throwable t) {
             AmLog.e(TAG, "old black curtain FAILED", t);
@@ -9311,8 +9621,10 @@ public class LandscapeCore {
         View oldCurtain = sOldBlackCurtainRef.get();
         if (oldCurtain != null && oldCurtain.getParent() instanceof ViewGroup) {
             ((ViewGroup) oldCurtain.getParent()).removeView(oldCurtain);
+            AmLog.i(TAG, "old black curtain removed");
         }
         sOldBlackCurtainRef = new WeakReference<>(null);
+        sOldCurtainSeq++;
         View oldFreeze = sOldFreezeRef.get();
         if (oldFreeze != null && oldFreeze.getParent() instanceof ViewGroup) {
             ((ViewGroup) oldFreeze.getParent()).removeView(oldFreeze);
@@ -9426,6 +9738,11 @@ public class LandscapeCore {
         if (!sRotationCoverArmed || a == null
                 || (!sWant && !sReturnTransition)) return;
         if (a.isFinishing()) return;
+        if (isMultiWindowMode(a)) {
+            AmLog.i(TAG, "black curtain skipped (multi-window)");
+            clearRotationCover();
+            return;
+        }
         if (SystemClock.uptimeMillis() - sRotationCoverAtMs > 8000L) {
             clearRotationCover();
             return;
@@ -9463,11 +9780,20 @@ public class LandscapeCore {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         sRotationCoverOverlayRef = new WeakReference<View>(overlay);
+        registerCurtain(overlay);
         AmLog.i(TAG, "black curtain added " + decor.getWidth() + "x" + decor.getHeight());
         final long attachedAt = SystemClock.uptimeMillis();
         overlay.postDelayed(new Runnable() {
             public void run() {
-                if (overlay.getParent() == null) return;
+                if (overlay.getParent() == null) {
+                    if (sRotationCoverOverlayRef.get() == overlay) {
+                        sRotationCoverOverlayRef = new WeakReference<View>(null);
+                        sRotationCoverArmed = false;
+                        sReturnTransition = false;
+                        AmLog.i(TAG, "black curtain detached -> cleared");
+                    }
+                    return;
+                }
                 long age = SystemClock.uptimeMillis() - attachedAt;
                 // 1.2.25：黑幕一直盖到播放页/封面真就绪，最多 6s；不再 1.2s 就撤。
                 // 1.3.1：回竖屏是补丁路径，最多只压 2.5s，避免又出现长时间黑屏。
@@ -9481,6 +9807,7 @@ public class LandscapeCore {
                         try {
                             ViewParent parent = overlay.getParent();
                             if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(overlay);
+                            AmLog.i(TAG, "black curtain removed");
                         } catch (Throwable ignored) {
                         }
                         if (sRotationCoverOverlayRef.get() == overlay) {
@@ -9529,6 +9856,7 @@ public class LandscapeCore {
         View old = sRotationCoverOverlayRef.get();
         if (old != null && old.getParent() instanceof ViewGroup) {
             ((ViewGroup) old.getParent()).removeView(old);
+            AmLog.i(TAG, "black curtain removed (clear)");
         }
         sRotationCoverOverlayRef = new WeakReference<>(null);
         sRotationCoverArmed = false;
@@ -9540,6 +9868,15 @@ public class LandscapeCore {
         if (a == null) return;
         sReturnTransition = false;
         boolean firstLandscape = !sAppliedLandscape;
+        final boolean alreadyLandscapeNow = isAlreadyLandscapeNow(a);
+        final boolean multiWin = isMultiWindowMode(a);
+        // 2.1.7：已经横屏（如 MV 全屏/自由窗口）时 setRequestedOrientation 不会重建 Activity，
+        // 再铺黑幕就没人来撤——15:41:28 就是这么黑了 23 秒。这种情况直接跳过黑幕/封面遮罩。
+        final boolean rotationVisual = firstLandscape && !alreadyLandscapeNow && !multiWin;
+        if (firstLandscape && !rotationVisual) {
+            AmLog.i(TAG, "rotation curtain skipped ("
+                    + (alreadyLandscapeNow ? "already landscape" : "multi-window") + ")");
+        }
         // 队列开着时先把浮层藏掉再转：旧窗口的队列卡片不参与系统转场，新窗口也少一层要收拾的视图。
         ipqPreHideForRotation();
         // 1.2.23：转之前先把三点菜单关掉。菜单窗口跟着 Activity 一起转时，
@@ -9547,8 +9884,8 @@ public class LandscapeCore {
         dismissActionSheet(a, null);
         // 1.2.25：先把旧窗口铺成纯黑，并多等 300ms 让 ActionSheet 真正关掉。
         // MIUI 把旧窗口缩成卡片时，卡片里是黑的，不再是菜单/播放页。
-        final boolean curtainAdded = firstLandscape && showOldBlackCurtain(a);
-        if (firstLandscape) {
+        final boolean curtainAdded = rotationVisual && showOldBlackCurtain(a);
+        if (rotationVisual) {
             // 保留封面复制，供新窗口 artwork 空窗补图；不再抓旧窗口快照。
             captureRotationCoverColor(a);
         }
@@ -9625,9 +9962,15 @@ public class LandscapeCore {
                 // 再等 120ms + 两帧让黑幕进 old-window snapshot，最后才请求竖屏。
                 sReturnTransition = true;
                 curtainAdded0 = showOldBlackCurtain(a);
-                captureRotationCoverColor(a);
-                sRotationCoverArmed = true;
-                sRotationCoverAtMs = SystemClock.uptimeMillis();
+                if (isMultiWindowMode(a)) {
+                    AmLog.i(TAG, "portrait curtain skipped (multi-window)");
+                    sRotationCoverArmed = false;
+                    sRotationCoverAtMs = 0L;
+                } else {
+                    captureRotationCoverColor(a);
+                    sRotationCoverArmed = true;
+                    sRotationCoverAtMs = SystemClock.uptimeMillis();
+                }
                 setRotationAnimationJumpcut(a);
                 AmLog.i(TAG, "portrait black curtain armed curtain=" + curtainAdded0);
             }
