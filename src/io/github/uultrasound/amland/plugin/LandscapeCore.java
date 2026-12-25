@@ -713,6 +713,9 @@ public class LandscapeCore {
                                     public void run() {
                                         try {
                                             if (!LandscapeCore.mode() || LandscapeCore.sIpqOn) return;
+                                            // 2.1.8：MV/全屏视频页跳过 pane guard，别把宿主视频页切回 SONG 面板
+                                            if (LandscapeCore.isFullScreenVideoActivity(act2)
+                                                    || LandscapeCore.mvPlaybackMarker(act2) != null) return;
                                             String pane = LandscapeCore.amppCurrentPaneName();
                                             if ("SONG".equals(pane)) return;
                                             AmLog.i(LandscapeCore.TAG,
@@ -1179,9 +1182,14 @@ public class LandscapeCore {
      *  只在两种情况下接管：刚进横屏的 3s 窗口期；或播放页确实还开着（state 3/6）。
      *  其余全部放行 AM 自己的 setRequestedOrientation，不再“每一枪都改”。 */
     static boolean wantKeepLandscape() {
-        if (sEntering) return SystemClock.uptimeMillis() - sEnterAtMs < 3000L;
-        if (isPlayerState(sSheetKnown ? sSheetState : -1)) return true;
-        return sSheetKnown && sSheetState == SHEET_COLLAPSED && hasAttachedLyricsFragment(sActivity);
+        if (sEntering && SystemClock.uptimeMillis() - sEnterAtMs < 3000L) return true;
+        Activity a = sActivity != null ? sActivity : activityOrAdopt();
+        // 2.1.8 rev3：只有仍在“前台可见”的播放器上下文（state 3/4/6 或 state<0 且
+        // player_root 实际占屏、或 FullScreenVideoActivity）才保持横屏；裸退到主页的迷你条不算。
+        if (shouldKeepLandscapeContext(a)) return true;
+        if (isPlayerState(sSheetKnown ? sSheetState : -1) && isPlayerPageForegroundVisible(a)) return true;
+        return sSheetKnown && sSheetState == SHEET_COLLAPSED
+                && isPlayerPageForegroundVisible(a) && hasAttachedLyricsFragment(a);
     }
 
     public static void onSheetCall(XC_MethodHook.MethodHookParam methodHookParam) {
@@ -1231,6 +1239,14 @@ public class LandscapeCore {
                     // 1.6.51：按 home 时 AM 会先把播放页 sheet 收起来（日志实录 state=2 -> state=4），
                     // 以前就把这当成"用户离开播放页"，240ms 后确认、转竖屏——回到前台已经是竖的。
                     AmLog.i(TAG, "sheet closed in background -> ignore (keep landscape)");
+                    return;
+                }
+                if (shouldKeepLandscapeContext(activity)) {
+                    // 2.1.8 rev3：state=4 且播放页前台可见（歌词/MV/收起过渡帧）才算播放器上下文；
+                    // 裸退回主页后 fragment 可能仍 attached 但 player_root 只有迷你条/移出屏幕，不算。
+                    // 这里仍安排 240ms 后复查：若收起动画结束、页面不可见/state=5 就立即回竖屏。
+                    AmLog.i(TAG, "sheet closed but still in player context -> keep landscape + recheck (state=" + intValue + ")");
+                    if (sWant || sAppliedLandscape) scheduleLeave(intValue);
                     return;
                 }
                 if (sWant || sAppliedLandscape) {
@@ -1423,13 +1439,22 @@ public class LandscapeCore {
             beh = findBehavior(a);
         }
         int st = readStateFast(beh);
-        if (isPlayerState(st)) {
+        // 2.1.8 rev3：只有前台可见的播放器上下文才算没离开；隐藏的迷你条不得重置 missingFrames
+        if (shouldKeepLandscapeContext(a)) {
+            sMissingFrames = 0;
+            if (isPlayerState(st)) {
+                sLastExpandedMs = SystemClock.uptimeMillis();
+                sWasExpanded = true;
+            }
+            return true;
+        }
+        if (isPlayerState(st) && isPlayerPageForegroundVisible(a)) {
             sMissingFrames = 0;
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
             return true;
         }
-        if (st < 0) return true;
+        if (st < 0 && isPlayerPageForegroundVisible(a)) return true;
         if (SystemClock.uptimeMillis() - sLandscapeAtMs < 1500L) return true;
         sMissingFrames++;
         if (sMissingFrames >= 4) {
@@ -1925,6 +1950,24 @@ public class LandscapeCore {
             }
         }
         return sb.toString();
+    }
+
+    /** 2.1.8：横屏 MV/全屏页轻量 UI 修补。
+     *  只保留 2.1.7 横屏 MV 页实际依赖的徽标缩放与底部间距（播放控制下移、音量条下移、
+     *  播放行间距及音量条防压兜底），跳过歌词裁剪/重排、歌词模糊、底部按钮 normalize 等重活。 */
+    private static void uiTweakMvLandscape(Activity a) {
+        try {
+            if (a == null || !isLandscapeScreen(a)) return;
+            long nowUi = SystemClock.uptimeMillis();
+            boolean settling = sOrientationChangedAtMs > 0
+                    && nowUi - sOrientationChangedAtMs < 300L;
+            tuneAudioBadge(a, true);
+            if (!settling) {
+                tuneLandscapeSpacing(a, true);
+            }
+        } catch (Throwable t) {
+            AmLog.e(TAG, "uiTweakMvLandscape FAILED", t);
+        }
     }
 
     private static void uiTweak(Activity a) {
@@ -3072,6 +3115,7 @@ public class LandscapeCore {
 
     /** 只清我们自己记的旧引用，不碰 AM 的 pane。 */
     private static void resetIpqStateOnly() {
+        ipqMvStopSuppress();
         sIpqOn = false;
         sQueueOpen = false;
         sIpqOpenToken++;
@@ -3089,6 +3133,13 @@ public class LandscapeCore {
         sIpqPaneAsked = false;
         sIpqFinishScheduled = false;
         sIpqFinishArmed = false;
+        sIpqMvNativeOpen = false;
+        sIpqMvNativeRestored = false;
+        sIpqMvNativeAttachDone = false;
+        sIpqNativeTries = 0;
+        sIpqMvNativeFragRef = null;
+        sMvPrewarmOnDemand = false;
+        sMvPrewarmFailedToNative = false;
     }
 
     /** 视图树被 AM 重建后：把我们记着的旧引用清空，并把 AM 拉回 SONG 态，别让它自己弹出原生队列页。 */
@@ -3523,6 +3574,22 @@ public class LandscapeCore {
         autoCaptureQueue(a);
     }
 
+    /** 2.1.8：横屏 MV 页专用最小队列修补。
+     *  只保留 2.1.7 的横屏队列点击代理与队列面板圆角材质，不跑 uiTweak/queueTweak 全套重活，
+     *  不预热队列、不巡逻封面；仅当队列面板确实打开/需要挂载时才拉左栏。 */
+    private static void queueTweakMvLandscape(Activity a) {
+        if (a == null || !isLandscapeScreen(a)) return;
+        if (sOrientationChangedAtMs > 0 && SystemClock.uptimeMillis() - sOrientationChangedAtMs < 300L) return;
+        ensureTapProxy(a);
+        if (sIpqOn || (sQPanelRef != null && sQPanelRef.get() != null)) {
+            try {
+                ensureNativeQueueLeftPane(a, true);
+                styleNativeQueueMaterial(a, true);
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
     /** 队列页整块搬过来后，把 AM 转场残留的低 alpha 拉回（共享元素/入场淡入跳过时会留 0.x）。 */
     private static void revealSubtree(View v, int depth) {
         if (v == null || depth > 24) return;
@@ -3803,6 +3870,10 @@ public class LandscapeCore {
      *  findByIdName 会跳过带这个 tag 的子树，避免污染正常队列查找。 */
     private static void maybePrewarmQueue(Activity a) {
         if (a == null || sIpqOn || sPrewarmFailed) return;
+        // 2.1.8：MV 播放页/全屏视频页绝不预热（2.1.7 竖屏 MV 页 prewarm 会改共享 qxf.a0=QUEUE 并抢宿主队列）。
+        if (isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null) return;
+        if (!isLandscapeScreen(a)) return;
+        if (sLandscapeAtMs == 0) return;
         if (!hasActivePlayerPage(a)) return;
         View decor = null;
         try { decor = a.getWindow().getDecorView(); } catch (Throwable ignore) {}
@@ -4208,40 +4279,121 @@ public class LandscapeCore {
         return v.getWidth() > 0 && v.getHeight() > 0 && v.isShown();
     }
 
-    private static String mvPlaybackMarker(Activity a) {
-        // 2.1.7：真机抓到的 MV 播放页资源层级标记（music_player.xml）：
-        //   id/artwork_container 里 video_surface(VISIBLE 704x396/1124x632)
-        //   + enter_full_screen(VISIBLE 130x130)
-        //   + artwork_image(INVISIBLE)。
-        // 动态封面也会占用 video_surface，但宿主 PlayerSongViewFragment 在播放 EditorialVideo
-        // 动态封面时会隐藏 enter_full_screen；所以三件套才是 MV 页的稳定界面标记。
+    /** 2.1.8：当前 Activity 是否为宿主全屏 MV 播放页。 */
+    private static boolean isFullScreenVideoActivity(Activity a) {
+        if (a == null) return false;
+        try {
+            String n = a.getClass().getName();
+            return n != null && n.endsWith("FullScreenVideoActivity");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isLandscapeScreen(Activity a) {
+        if (a == null) return false;
+        try {
+            return a.getResources().getConfiguration().orientation
+                    == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String fmtAlpha(float v) {
+        if (v < 0f) return "-";
+        int x = Math.round(v * 100f);
+        int whole = x / 100;
+        int frac = Math.abs(x % 100);
+        return whole + "." + (frac < 10 ? "0" : "") + frac;
+    }
+
+    /** 2.1.8：只基于当前窗口视图树判断 MV 标记（供 Activity 与 dec-only 调用共用）。
+     *  宿主 7.1.0：MV 视频分支把 p89 SurfaceTextureListener 挂在 video_surface 上（txf.h），
+     *  动态封面/普通歌页会被 txf.b 清空；enter_full_screen 在 MV 播放时被宿主 setVisibility(8)，
+     *  artwork_image 随 PlayerPageBase.F1(z) 在 VISIBLE/INVISIBLE 之间切换，不能作为硬条件。 */
+    private static String mvUiMarker(View dec) {
         String uiProbe = "";
         try {
-            View root = a.getWindow() == null ? null : a.getWindow().getDecorView();
-            View art = findByIdName(root, "artwork_container");
-            View scope = art != null ? art : root;
+            if (dec == null) return null;
+            View art = findByIdName(dec, "artwork_container");
+            View scope = art != null ? art : dec;
             View vs = findByIdName(scope, "video_surface");
             View fs = findByIdName(scope, "enter_full_screen");
             View img = findByIdName(scope, "artwork_image");
             boolean vsVis = viewOnScreen(vs);
+            float vsAlpha = vs == null ? -1f : vs.getAlpha();
+            float imgAlpha = img == null ? -1f : img.getAlpha();
             boolean fsVis = viewOnScreen(fs);
             boolean imgVis = img != null && img.getVisibility() == View.VISIBLE;
+            android.view.TextureView tv = vs instanceof android.view.TextureView
+                    ? (android.view.TextureView) vs : null;
+            android.view.TextureView.SurfaceTextureListener lst = tv != null ? tv.getSurfaceTextureListener() : null;
+            String lstCls = lst == null ? "-" : lst.getClass().getName();
+            boolean p89 = lstCls.equals("defpackage.p89") || lstCls.endsWith(".p89");
+            boolean avail = tv != null && tv.isAvailable();
             uiProbe = "art=" + (art != null ? "1" : "0")
                     + " vs=" + (vs == null ? "null" : (vsVis ? "V" : "H"))
+                    + "/a=" + fmtAlpha(vsAlpha)
+                    + "/lst=" + (lst == null ? "-" : (p89 ? "p89" : lst.getClass().getSimpleName()))
+                    + "/avail=" + (avail ? "1" : "0")
                     + " fs=" + (fs == null ? "null" : (fsVis ? "V" : "H"))
-                    + " img=" + (img == null ? "null" : (imgVis ? "V" : "H"));
-            if (vsVis && fsVis && !imgVis) {
+                    + " img=" + (img == null ? "null" : (imgVis ? "V" : "H"))
+                    + "/a=" + fmtAlpha(imgAlpha);
+            // 1) 主标记：video_surface 上挂着宿主视频 SurfaceTextureListener（MV 为 p89；
+            //    类名被二次混淆时接受任意非 null listener——宿主只会用 txf.h 往这里挂 p89）。
+            //    配合 video_surface 在屏/alpha 正常或封面层已隐藏，排除已脱窗的残留视图。
+            if (vs != null && lst != null && (vsVis || !imgVis)) {
+                String tag = p89 ? "ui:mv_surface:p89" : "ui:mv_surface:listener";
                 if (!uiProbe.equals(sLastMvUiProbe)) {
                     sLastMvUiProbe = uiProbe;
-                    AmLog.i(TAG, "mv probe: " + uiProbe + " -> MV UI marker");
+                    AmLog.i(TAG, "mv probe: " + uiProbe + " -> MV UI marker (" + tag + ")");
                 }
-                return "ui:video_surface+enter_full_screen";
+                return tag;
+            }
+            // 2) 播放中 UI 标记：video_surface 在屏且视频层 alpha 占主导、封面层不可见/已淡出；
+            //    不再要求 enter_full_screen 可见，也不再用旧的 enter_full_screen 组合兜底。
+            boolean coverHidden = img == null || !imgVis || imgAlpha < 0.5f;
+            if (vsVis && vsAlpha >= 0.5f && coverHidden) {
+                if (!uiProbe.equals(sLastMvUiProbe)) {
+                    sLastMvUiProbe = uiProbe;
+                    AmLog.i(TAG, "mv probe: " + uiProbe + " -> MV UI marker (ui:video_active)");
+                }
+                return "ui:video_active";
             }
         } catch (Throwable ignoreUi) {
         }
         if (!uiProbe.equals(sLastMvUiProbe)) {
             sLastMvUiProbe = uiProbe;
             AmLog.i(TAG, "mv probe: " + uiProbe + " (UI marker not matched)");
+        }
+        return null;
+    }
+
+    private static boolean isMvDecor(View dec) {
+        try {
+            return mvUiMarker(dec) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isMvUiActivity(View dec) {
+        try {
+            Activity fa = dec == null ? null : activityOf(dec);
+            return isFullScreenVideoActivity(fa) || (fa != null && mvPlaybackMarker(fa) != null);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String mvPlaybackMarker(Activity a) {
+        if (a == null) return null;
+        try {
+            View root = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            String ui = mvUiMarker(root);
+            if (ui != null) return ui;
+        } catch (Throwable ignoreUi) {
         }
         // 备用：宿主播放模型标记（PlayerMainFragment.M 为 MusicVideo/UploadedVideo）。
         // 真机上该字段有时还是 Song/尚未更新，所以只做后备。
@@ -4281,6 +4433,116 @@ public class LandscapeCore {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    /** 2.1.8：播放器上下文判定（与 MV 是否命中 marker 解耦）。
+     *  用户要求：横屏会话中只要仍在播放器页，不管静态封面/歌词/MV/暂停/缓冲都保持横屏；
+     *  MainActivity 播放页 = state 3/4/6 且 PlayerMainFragment 视图仍挂窗且**播放页真的在前台可见**；
+     *  state<0 的 MV/过渡页同样要求视图仍挂窗且可见；顶层 FullScreenVideoActivity 也算播放器页。
+     *  2.1.8 rev3：裸退回主页后宿主仍保留 PlayerMainFragment（只是 sheet 收成迷你条/移出屏外，
+     *  state 可能仍报 4），因此必须再量 player_root 的全局可见面积与祖先 alpha，不能只看 attached。
+     *  只有离开到主页/搜索/资料库（页面不可见/视图卸载/state 5 HIDDEN）或用户手动关横屏才 forcePortrait。 */
+    private static boolean sLastPlayerFgVisible = false;
+    private static String sLastPlayerFgProbe = "";
+
+    private static float effectiveViewAlpha(View v) {
+        if (v == null) return 0f;
+        float a = 1f;
+        Object p = v;
+        int depth = 0;
+        while (p instanceof View && depth++ < 32) {
+            View vv = (View) p;
+            a *= vv.getAlpha();
+            if (a <= 0.01f) return 0f;
+            p = vv.getParent();
+        }
+        return a;
+    }
+
+    private static boolean viewCoversScreen(View v, float minHeightRatio, float minWidthRatio) {
+        if (v == null || !v.isAttachedToWindow() || !v.isShown()) return false;
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
+        android.graphics.Rect r = new android.graphics.Rect();
+        if (!v.getGlobalVisibleRect(r)) return false;
+        android.util.DisplayMetrics dm = v.getResources().getDisplayMetrics();
+        if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return false;
+        return r.height() >= dm.heightPixels * minHeightRatio
+                && r.width() >= dm.widthPixels * minWidthRatio;
+    }
+
+    /** 2.1.8 rev3：播放页是否真的在前台可见。
+     *  宿主布局证据：fragment_music_content/player.xml 里 PlayerMainFragment 挂在 player_sheet_container
+     *  （PlayerBottomSheetBehavior，peek=0dp/收起显示 48dp 迷你条），裸退回主页时 fragment 视图仍 attached，
+     *  但 player_root 只剩屏幕底部的迷你条或整棵被移出屏幕；player_coordinator 还常用 alpha=0 隐藏 sheet。
+     *  这里要求 player_root（不存在时退回 fragment 根视图）在屏内占高 ≥30%、宽 ≥25%，且祖先链 alpha>0.05；
+     *  阈值参考 2.1.2 歌词页可见性判定（35%/25%），对播放页略放宽以容忍转场/分屏。 */
+    private static boolean isPlayerPageForegroundVisible(Activity a) {
+        boolean ok = false;
+        String probe = "no-fragment";
+        try {
+            if (a == null) return false;
+            Object fm = findActivityFragmentManager(a);
+            Object p = findPlayerMainFragment(fm, 0);
+            if (p == null) {
+                probe = "fragment=null";
+            } else {
+                View frag = fragViewOf(p);
+                if (frag == null || !frag.isAttachedToWindow() || !frag.isShown()) {
+                    probe = "fragHidden";
+                } else {
+                    View root = findByIdName(frag, "player_root");
+                    View target = root != null ? root : frag;
+                    android.util.DisplayMetrics dm = frag.getResources().getDisplayMetrics();
+                    android.graphics.Rect r = new android.graphics.Rect();
+                    boolean vis = target.isAttachedToWindow() && target.isShown()
+                            && target.getWidth() > 0 && target.getHeight() > 0
+                            && target.getGlobalVisibleRect(r);
+                    float ratioH = dm.heightPixels > 0 ? (float) r.height() / dm.heightPixels : 0f;
+                    float ratioW = dm.widthPixels > 0 ? (float) r.width() / dm.widthPixels : 0f;
+                    float alpha = effectiveViewAlpha(target);
+                    probe = "root=" + (root != null ? "1" : "0")
+                            + " vis=" + (vis ? "1" : "0")
+                            + " rect=" + r.width() + "x" + r.height()
+                            + " screen=" + dm.widthPixels + "x" + dm.heightPixels
+                            + " ratio=" + String.format(java.util.Locale.US, "%.2f/%.2f", ratioH, ratioW)
+                            + " alpha=" + String.format(java.util.Locale.US, "%.2f", alpha);
+                    ok = vis && alpha > 0.05f && ratioH >= 0.30f && ratioW >= 0.25f;
+                }
+            }
+        } catch (Throwable t) {
+            probe = "err:" + t.getClass().getSimpleName();
+            ok = false;
+        }
+        if (ok != sLastPlayerFgVisible) {
+            sLastPlayerFgVisible = ok;
+            sLastPlayerFgProbe = probe;
+            AmLog.i(TAG, "player foreground: visible=" + ok + " " + probe);
+        }
+        return ok;
+    }
+
+    private static boolean isPlayerContextForKeep(Activity a) {
+        if (a == null) return false;
+        try {
+            if (isFullScreenVideoActivity(a)) return true;
+            if (!hasActivePlayerPage(a)) return false;
+            // 2.1.8 rev3：attached 不够，裸退后迷你条/移出屏幕的播放页也必须判为已离开
+            if (!isPlayerPageForegroundVisible(a)) return false;
+            int st = readState(findBehavior(a));
+            if (isPlayerState(st)) return true;          // 3=EXPANDED, 6=HALF_EXPANDED/LANDSCAPE
+            if (st == SHEET_COLLAPSED) return true;      // 4=COLLAPSED（歌词/MV/过渡页，已限定前台可见）
+            if (st < 0) return true;                     // 宿主读不到 state 的 MV/过渡页（已限定前台可见）
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 横屏会话仍生效且仍在播放器上下文。手动关闭横屏会清掉 sWant/mode，此门控随之失效。 */
+    private static boolean shouldKeepLandscapeContext(Activity a) {
+        if (a == null) return false;
+        if (!(sWant || mode() || sAppliedLandscape || sEntering)) return false;
+        return isPlayerContextForKeep(a);
     }
 
     private static boolean hasActivePlayerPage(Activity a) {
@@ -4671,6 +4933,40 @@ public class LandscapeCore {
     }
 
     private static void prewarmQueue(Activity a) {
+        prewarmQueue(a, sMvPrewarmOnDemand);
+    }
+
+    private static void prewarmQueue(Activity a, boolean allowMvExplicit) {
+        if (a == null) return;
+        if (isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null) {
+            if (!allowMvExplicit) {
+                AmLog.i(TAG, "prewarm: skip (MV/fullscreen page)");
+                if (sIpqOn && sIpqPrewarmWait && !sIpqPrewarmUsed) {
+                    // 2.1.8-2111：窗口切换瞬间 startIpq 没识别出 MV、这里才识别到时，
+                    // 不能把 sIpqPrewarmWait 留在 true 等一个永远不会 ready 的预热。
+                    sIpqPrewarmWait = false;
+                    sIpqMvNativeOpen = true;
+                    sIpqNativeTries = 0;
+                    AmLog.i(TAG, "prewarm: skip while ipq open -> switch to native queue pane path");
+                    final Activity fa = sActivity != null ? sActivity : a;
+                    final int ft = sIpqOpenToken;
+                    try {
+                        View fd = fa == null ? null : fa.getWindow().getDecorView();
+                        if (fd != null) fd.post(new Runnable() {
+                            public void run() { ipqOpenMvNativeQueue(fa, ft); }
+                        });
+                    } catch (Throwable ignore) {}
+                }
+                return;
+            }
+            // 2.1.8-2113：只有用户已经在 MV/全屏页显式点了队列时才按需走一次；
+            // 不是 tick 主动预热（maybePrewarmQueue 仍对 MV/全屏硬跳过）。
+            AmLog.i(TAG, "prewarm: allow on-demand once (explicit MV/fullscreen queue click)");
+        }
+        if (!isLandscapeScreen(a)) {
+            AmLog.i(TAG, "prewarm: skip (not landscape)");
+            return;
+        }
         sPrewarmBuiltAt = SystemClock.uptimeMillis();
         try {
             View dec = a.getWindow().getDecorView();
@@ -4683,7 +4979,9 @@ public class LandscapeCore {
                 return;
             }
             // 先看有没有已经存在的原生队列实例：它带着原生参数建的，三段齐全。
-            try {
+            // MV/全屏页不做这个复用探测：避免把宿主既有的隐藏原生队列 fragment 重新 show 出来。
+            boolean mvPage = isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null;
+            if (!mvPage) try {
                 Object nativeQ = findExistingQueueFragment(fm, 0);
                 if (nativeQ != null) {
                     View nv = fragViewOf(nativeQ);
@@ -5017,120 +5315,6 @@ public class LandscapeCore {
         return best;
     }
 
-    /** 原生打开队列时默认把「继续播放」那一段顶到最上面。我们抢来的列表是滚到 0 的，
-     *  所以这里先在离屏状态下把列表逐行滚一遍，找到「继续播放」段头所在的位置，
-     *  记下来，等挂进面板后再按这个位置对齐。 */
-    private static int sQueueAnchor = -1;
-
-    private static int findSectionPos(View rv, String want) {
-        try {
-            Method lmGetter = null;
-            for (Method m : allMethods(rv.getClass())) {
-                if (m.getParameterTypes().length == 0
-                        && m.getReturnType().getName().endsWith("RecyclerView$LayoutManager")) { lmGetter = m; break; }
-                if (m.getParameterTypes().length == 0
-                        && m.getReturnType().getName().endsWith("LayoutManager")) { lmGetter = m; break; }
-            }
-            if (lmGetter == null) return -1;
-            Object lm = lmGetter.invoke(rv);
-            if (lm == null) return -1;
-            Method toPos = null;
-            for (Method m : allMethods(lm.getClass())) {
-                Class<?>[] q = m.getParameterTypes();
-                if (q.length == 2 && q[0] == Integer.TYPE && q[1] == Integer.TYPE) { toPos = m; break; }
-            }
-            if (toPos == null) return -1;
-            int w = rv.getWidth() > 0 ? rv.getWidth() : 1000;
-            int h = rv.getHeight() > 0 ? rv.getHeight() : 1000;
-            int count = adapterItemCount(rv);
-            if (count <= 0) count = 200;
-            for (int i = 0; i < count && i < 200; i++) {
-                toPos.invoke(lm, Integer.valueOf(i), Integer.valueOf(0));
-                rv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
-                rv.layout(0, 0, w, h);
-                View first = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildAt(0) : null;
-                String t = textsOf(first, 6);
-                if (t != null && t.contains(want)) {
-                    AmLog.i(TAG, "ipq: anchor found at " + i + " " + t);
-                    return i;
-                }
-            }
-            AmLog.i(TAG, "ipq: anchor not found in " + count);
-        } catch (Throwable t) {
-            AmLog.i(TAG, "ipq: anchor probe failed " + t);
-        }
-        return -1;
-    }
-
-    /** 逐位置步进找「继续播放」段头。每步只做 scrollToPosition，交给 RecyclerView 自己排版，
-     *  不像之前那样在外部强 measure/layout（那会把列表搞成空白）。视图此时是 INVISIBLE，不会闪。 */
-    private static void scanAnchor(final View rv, final int i, final int count) {
-        if (!(rv instanceof ViewGroup)) return;
-        try {
-            if (i > count) {
-                rv.setVisibility(View.VISIBLE);
-                if (sQueueAnchor >= 0) scrollToPos(rv, sQueueAnchor);
-                else {
-                    try {
-                        rv.getClass().getMethod("scrollToPosition", Integer.TYPE)
-                                .invoke(rv, Integer.valueOf(0));
-                    } catch (Throwable ignore) {}
-                }
-                AmLog.i(TAG, "ipq: anchor scan done pos=" + sQueueAnchor);
-                return;
-            }
-            rv.getClass().getMethod("scrollToPosition", Integer.TYPE).invoke(rv, Integer.valueOf(i));
-        } catch (Throwable t) {
-            rv.setVisibility(View.VISIBLE);
-            AmLog.i(TAG, "ipq: anchor scan failed " + t);
-            return;
-        }
-        rv.postDelayed(new Runnable() {
-            public void run() {
-                View f0 = ((ViewGroup) rv).getChildAt(0);
-                String t = textsOf(f0, 4);
-                if (t != null && t.contains("继续播放")) {
-                    sQueueAnchor = i;
-                    scrollToPos(rv, i);
-                    rv.setVisibility(View.VISIBLE);
-                    AmLog.i(TAG, "ipq: anchor found " + i + " " + t);
-                    for (int k = 0; k < 2; k++) {
-                        rv.postDelayed(new Runnable() {
-                            public void run() {
-                                scrollToPos(rv, sQueueAnchor);
-                                View c0 = ((ViewGroup) rv).getChildAt(0);
-                                AmLog.i(TAG, "ipq: anchor reapply " + sQueueAnchor
-                                        + " first=" + textsOf(c0, 4));
-                            }
-                        }, 260L + k * 420L);
-                    }
-                    return;
-                }
-                scanAnchor(rv, i + 1, count);
-            }
-        }, 8L);
-    }
-
-    private static void scrollToPos(View rv, int pos) {
-        try {
-            for (Method m : allMethods(rv.getClass())) {
-                if (m.getParameterTypes().length == 0
-                        && m.getReturnType().getName().endsWith("LayoutManager")) {
-                    Object lm = m.invoke(rv);
-                    if (lm == null) continue;
-                    for (Method mm : allMethods(lm.getClass())) {
-                        Class<?>[] q = mm.getParameterTypes();
-                        if (q.length == 2 && q[0] == Integer.TYPE && q[1] == Integer.TYPE) {
-                            mm.invoke(lm, Integer.valueOf(pos), Integer.valueOf(0));
-                            return;
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignore) {}
-    }
-
     /** 把 1~2px 的细分隔线找出来隐藏掉（吸顶条搬进面板后，AM 的分割线会残留一条）。 */
     private static int hideThinLines(ViewGroup g, float dp) {
         int n = 0;
@@ -5244,7 +5428,6 @@ public class LandscapeCore {
                         AmLog.i(TAG, "prewarm: ready items=" + items + " adapter=" + hasAdapter(rv) + " rows=" + rows
                                 + " rv=" + rv.getWidth() + "x" + rv.getHeight());
                         AmLog.i(TAG, "prewarm: types " + typeRuns(rv));
-                        sQueueAnchor = findSectionPos(rv, "继续播放");
                         AmLog.i(TAG, "prewarm: labels " + textsOf(root, 30));
                         return;
                     }
@@ -6946,6 +7129,256 @@ public class LandscapeCore {
         AmLog.i(TAG, "ipq: fast panel attached, AM pane untouched");
     }
 
+    /** 2.1.8-2113：MV/全屏页显式点队列的按需预热真的失败时，才兜底到宿主
+     *  原生 QUEUE pane 捕获分支（保留 2112 的同帧隐藏队列壳 + 直接 t1(SONG) 恢复）。 */
+    private static void ipqMvFallbackToNative(final Activity a, final int token, String why) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        if (sIpqMvNativeOpen) return;
+        if (sIpqPrewarmUsed) return;
+        AmLog.i(TAG, "ipq: mv on-demand prewarm failed -> native queue pane fallback (" + why + ")");
+        try { dropPrewarmFragment(); } catch (Throwable ignore) {}
+        sPrewarmReady = false;
+        sPrewarmFailed = false;
+        sIpqPrewarmWait = false;
+        sIpqPrewarmRetries = 0;
+        sMvPrewarmOnDemand = false;
+        sMvPrewarmFailedToNative = true;
+        sIpqMvNativeOpen = true;
+        sIpqMvNativeRestored = false;
+        sIpqMvNativeAttachDone = false;
+        sIpqNativeTries = 0;
+        sIpqMvNativeFragRef = null;
+        sIpqMvSongAttempts = 0;
+        sIpqMvHideRootRef = null;
+        ipqOpenMvNativeQueue(a, token);
+    }
+
+    /** 2.1.8-2111：MV/全屏横屏页显式点队列（现在仅按需预热失败后的兜底）。
+     *  不做主动预热，先开我们的圆角右栏，再请求宿主原生 QUEUE pane 把队列
+     *  NewPlayerQueueViewFragment 造出来并搬进右栏（旧 native capture 分支）。
+     */
+    private static void ipqOpenMvNativeQueue(final Activity a, final int token) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        final View dec = a == null ? null : a.getWindow().getDecorView();
+        if (dec == null) { sIpqOn = false; return; }
+        hideFloatButtons(dec);
+        if (!ipqEnsurePanel(a)) { sIpqOn = false; return; }
+        sIpqPaneAsked = true;
+        final boolean requested = requestHostPane(a, "QUEUE");
+        AmLog.i(TAG, "ipq: mv native open request QUEUE ok=" + requested);
+        if (!requested) {
+            ipqMvFallbackToPrewarm(a, token, dec, "native pane unavailable");
+            return;
+        }
+        // 原生队列 fragment 是异步 add 的：轮询由 ipqAttach 的 native 分支负责。
+        dec.post(new Runnable() {
+            public void run() { ipqAttach(a, token); }
+        });
+    }
+
+    /** 找宿主 PlayerMainFragment 的 pane 枚举（含 SONG/QUEUE/LYRICS 的嵌套枚举）。 */
+    private static Class<?> findHostPaneEnum(Class<?> pfCls) {
+        try {
+            Class<?>[] nested = pfCls.getDeclaredClasses();
+            for (Class<?> dc : nested) {
+                if (!dc.isEnum()) continue;
+                Object[] cs = dc.getEnumConstants();
+                if (cs == null) continue;
+                boolean q = false, so = false;
+                for (Object c : cs) {
+                    if (!(c instanceof Enum)) continue;
+                    String n = ((Enum<?>) c).name();
+                    if ("QUEUE".equals(n)) q = true;
+                    if ("SONG".equals(n)) so = true;
+                }
+                if (q && so) return dc;
+            }
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    /** 直接调宿主 PlayerMainFragment 的原生 pane 切换（t1(n,Bundle)），不经过
+     *  AM++ selectPane 的歌词展开副作用；MV/全屏页显式开队列和收尾回 SONG 用。 */
+    private static boolean requestHostPane(Activity a, String paneName) {
+        try {
+            if (a == null) return false;
+            Object pf = findPlayerMainFragment(findActivityFragmentManager(a), 0);
+            if (pf == null) {
+                AmLog.i(TAG, "ipq: host pane " + paneName + " skipped (no PlayerMainFragment)");
+                return false;
+            }
+            View pv = fragViewOf(pf);
+            View decNow = a.getWindow() == null ? null : a.getWindow().getDecorView();
+            if (pv == null || !pv.isAttachedToWindow() || decNow == null || !attachedTo(pv, decNow)) {
+                AmLog.i(TAG, "ipq: host pane " + paneName + " skipped (player view not in this window)");
+                return false;
+            }
+            Class<?> enumCls = findHostPaneEnum(pf.getClass());
+            if (enumCls == null) {
+                AmLog.i(TAG, "ipq: host pane " + paneName + " skipped (pane enum missing)");
+                return false;
+            }
+            Object pane = Enum.valueOf((Class) enumCls, paneName);
+            Method target = null;
+            try {
+                target = pf.getClass().getMethod("t1", enumCls, android.os.Bundle.class);
+            } catch (Throwable ignore) {}
+            if (target == null) {
+                for (Method m : pf.getClass().getDeclaredMethods()) {
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length == 2 && ps[0] == enumCls && ps[1] == android.os.Bundle.class) {
+                        target = m;
+                        break;
+                    }
+                }
+            }
+            if (target == null) {
+                AmLog.i(TAG, "ipq: host pane " + paneName + " skipped (selectPane method missing)");
+                return false;
+            }
+            boolean j = false, k = false;
+            try {
+                java.lang.reflect.Field jf = pf.getClass().getDeclaredField("j");
+                java.lang.reflect.Field kf = pf.getClass().getDeclaredField("k");
+                jf.setAccessible(true);
+                kf.setAccessible(true);
+                j = jf.getBoolean(pf);
+                k = kf.getBoolean(pf);
+            } catch (Throwable ignore) {}
+            if (j || k) {
+                AmLog.i(TAG, "ipq: host pane " + paneName + " guard busy j=" + j + " k=" + k + " -> reset");
+                resetPaneTransitionGuards(pf);
+            }
+            target.setAccessible(true);
+            target.invoke(pf, pane, null);
+            AmLog.i(TAG, "ipq: host t1(" + paneName + ") invoked via " + target.getName());
+            return true;
+        } catch (Throwable t) {
+            AmLog.e(TAG, "ipq: host pane " + paneName + " FAILED", t);
+            return false;
+        }
+    }
+
+    /** 原生 QUEUE pane 没起来：把宿主切回 SONG，再按需预热一次（仅显式点击触发）。 */
+    private static void ipqMvFallbackToPrewarm(final Activity a, final int token,
+                                               final View dec, String why) {
+        if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        if (sIpqPrewarmUsed) return;
+        if (sMvPrewarmOnDemand) return;
+        if (sMvPrewarmFailedToNative) {
+            AmLog.i(TAG, "ipq: mv native fallback also unavailable; keep panel error");
+            ipqShowQueueError("队列加载失败，请关闭面板后重试");
+            return;
+        }
+        sMvPrewarmOnDemand = true;
+        ipqMvStopSuppress();
+        sIpqMvNativeOpen = false;
+        sIpqPrewarmWait = true;
+        sIpqNativeTries = 0;
+        sIpqPrewarmRetries = 0;
+        sPrewarmFailed = false;
+        AmLog.i(TAG, "ipq: mv fallback -> on-demand prewarmQueue (" + why + ")");
+        try {
+            String cur = amppCurrentPaneName();
+            if (!"SONG".equals(cur)) {
+                boolean direct = requestHostPane(a, "SONG");
+                AmLog.i(TAG, "ipq: mv fallback restore SONG cur=" + cur + " direct=" + direct);
+            }
+        } catch (Throwable ignore) {}
+        if (dec == null) return;
+        dec.post(new Runnable() {
+            public void run() { prewarmQueue(a, true); }
+        });
+        dec.postDelayed(new Runnable() {
+            public void run() { ipqAwaitPrewarm(a, token, dec, 0); }
+        }, 100L);
+    }
+
+    /** 原生队列列表搬进右栏后：把宿主从 QUEUE 切回 SONG，左栏恢复播放页。
+     *  MV/全屏页绝不能调 ipqForceArtwork（它已被 isMvDecor 拦住），这里只做
+     *  pane 恢复 + 隐藏原生队列 fragment/root + 左栏几何归位。 */
+    private static void ipqScheduleNativeSongRestore(final Activity act, final int token) {
+        if (act == null) return;
+        final View dec = act.getWindow().getDecorView();
+        if (dec == null) return;
+        AmLog.i(TAG, "ipq: mv native captured -> schedule SONG restore (direct t1)");
+        sIpqMvSongAttempts = 0;
+        dec.postDelayed(new Runnable() {
+            public void run() { ipqMvNativeEnsureSong(act, token, 0); }
+        }, 120L);
+    }
+
+    /** 2.1.8-2112：MV/全屏页队列修复。
+     *  不再走 AM++ selectPane（它会在 QUEUE/SONG 间做转场并把 SONG 视图重排成空封面），
+     *  而是直接调用宿主 PlayerMainFragment.t1(SONG)，并以「宿主真实 pane 字段 == SONG」
+     *  且「原生队列壳不可见」作为成功条件；未达成就在 120~300ms 后重试。 */
+    private static void ipqMvNativeEnsureSong(final Activity act, final int token,
+                                              final int attempt) {
+        if (!sIpqOn || token != sIpqOpenToken || sIpqClosing) return;
+        final View dec = act == null ? null : act.getWindow().getDecorView();
+        if (dec == null) return;
+        final android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
+        // 每一轮先把可能被宿主/AM++ 重新 show 的队列壳按回 GONE。
+        ipqMvSuppressQueueShell(act, dec, col, "ensure#" + attempt);
+        String cur = hostCurrentPaneName(act);
+        if (cur == null) cur = amppCurrentPaneName();
+        boolean shellVisible = ipqMvQueueShellVisible(act, dec, col);
+        boolean songVisible = ipqMvSongViewVisible(dec, col);
+        if (!"SONG".equals(cur)) {
+            boolean direct = requestHostPane(act, "SONG");
+            AmLog.i(TAG, "ipq: mv native ensure SONG#" + attempt + " hostPane=" + cur
+                    + " direct=" + direct + " shellVis=" + shellVisible);
+        } else if (!songVisible && attempt > 0) {
+            // 字段已经是 SONG 但播放页还没回来：再 t1 一次，把 SONG fragment 真正挂回 host。
+            boolean direct = requestHostPane(act, "SONG");
+            AmLog.i(TAG, "ipq: mv native retry SONG#" + attempt
+                    + " songVis=false direct=" + direct);
+        }
+        if ("SONG".equals(cur) && !shellVisible && songVisible) {
+            ipqMvSuppressQueueShell(act, dec, col, "restored");
+            restoreLeftPaneGeometry(dec);
+            ipqShowLiveLeft(dec);
+            if (!sIpqMvNativeRestored) {
+                sIpqMvNativeRestored = true;
+                restoreFloatButtons();
+                AmLog.i(TAG, "ipq: mv native SONG restored (hostPane=SONG shell=hidden songVis=true attempt="
+                        + attempt + ")");
+            }
+            return;
+        }
+        if (attempt >= 12) {
+            if ("SONG".equals(cur) && !sIpqMvNativeRestored) {
+                // 宿主字段已回 SONG、壳也被压制住，但 SONG 视图暂时量不到：再等一轮观察，
+                // 保持 shell 压制即可，绝不把原生队列壳放出来。
+                AmLog.i(TAG, "ipq: mv native SONG pending (hostPane=SONG shellVis="
+                        + shellVisible + " songVis=" + songVisible + ")");
+            }
+            dec.postDelayed(new Runnable() {
+                public void run() { ipqMvNativeEnsureSong(act, token, attempt + 1); }
+            }, 300L);
+            return;
+        }
+        dec.postDelayed(new Runnable() {
+            public void run() { ipqMvNativeEnsureSong(act, token, attempt + 1); }
+        }, 180L);
+    }
+
+    /** 2.1.8-2112：读取宿主 PlayerMainFragment 自己保存的 pane 字段（字段名 a）。
+     *  它才是真正决定左栏挂的是 SONG 还是 QUEUE 的源；AM++ session 字段可能滞后。 */
+    private static String hostCurrentPaneName(Activity a) {
+        try {
+            Object pf = findPlayerMainFragment(findActivityFragmentManager(a), 0);
+            if (pf == null) return null;
+            java.lang.reflect.Field f = pf.getClass().getDeclaredField("a");
+            f.setAccessible(true);
+            Object v = f.get(pf);
+            if (v instanceof Enum) return ((Enum<?>) v).name();
+            return v == null ? null : String.valueOf(v);
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
     /** 1.6.53：取一个 View 所属的 Activity（ContextWrapper 逐层剥）。 */
     private static Activity activityOf(View v) {
         try {
@@ -7092,6 +7525,7 @@ public class LandscapeCore {
     private static void ipqAwaitPrewarm(final Activity a, final int token,
                                         final View dec, final int tries) {
         if (token != sIpqOpenToken || !sIpqOn || sIpqClosing) return;
+        if (sIpqMvNativeOpen) return;
         View rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
         if (prewarmDeadFor(rv, a)) {
             purgeDeadPrewarm("await");
@@ -7106,8 +7540,17 @@ public class LandscapeCore {
             // 1.2.19：关闭态把预热根改成了 GONE，重新挂载前必须放回 VISIBLE，
             // 否则 rv 在 GONE 的父容器里量出来是 0x0，面板会空。
             setPrewarmVisible(true);
-            AmLog.i(TAG, "ipq: prewarm ready, attach after " + tries + " ticks");
+            AmLog.i(TAG, "ipq: prewarm: ready tries=" + tries
+                    + " items=" + adapterItemCount(rv));
+            if (sMvPrewarmOnDemand) {
+                AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=true");
+            }
             ipqAttach(a, token);
+            return;
+        }
+        if (sMvPrewarmOnDemand && !sIpqMvNativeOpen && (sPrewarmFailed || tries >= 30)) {
+            ipqMvFallbackToNative(a, token,
+                    "on-demand prewarm failed tries=" + tries + " failed=" + sPrewarmFailed);
             return;
         }
         if (sPrewarmFailed && sIpqPrewarmRetries < 2) {
@@ -7158,6 +7601,23 @@ public class LandscapeCore {
             p = p.getParent() instanceof View ? (View) p.getParent() : null;
         }
         return false;
+    }
+
+    /** 2.1.8-2111：在 decor 里找宿主原生队列列表 queue_main_content；跳过我们自己的右栏
+     *  （rv 搬进来后仍挂在 decor 下），优先返回真正可见/挂窗的原生实例，避开旧隐藏副本。 */
+    private static View findNativeQueueRv(View dec, View col) {
+        if (dec == null) return null;
+        java.util.ArrayList<View> hits = new java.util.ArrayList<View>();
+        try { collectRaw(dec, "queue_main_content", hits); } catch (Throwable ignore) {}
+        View fallback = null;
+        for (int i = 0; i < hits.size(); i++) {
+            View v = hits.get(i);
+            if (v == null || v == col) continue;
+            if (col != null && ipqIsAncestor(col, v)) continue;
+            if (v.isAttachedToWindow() && v.isShown()) return v;
+            if (fallback == null && v.getParent() != null) fallback = v;
+        }
+        return fallback;
     }
 
     private static void ipqComputeQueueRoot(View dec, View col) {
@@ -7350,7 +7810,40 @@ public class LandscapeCore {
 
 
     /** AM 回 SONG 后大封面有时 alpha 被压成 0，这里把它和祖先一起撬回可见。 */
+    private static android.graphics.Bitmap ipqCopyCachedCover() {
+        android.graphics.Bitmap src = sIpqCoverBmp;
+        if (src == null || src.isRecycled()) return null;
+        try {
+            return src.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 校验旧缓存 bitmap 是否还被窗口里的 ImageView 引用，避免误回收宿主仍在画的图。 */
+    private static boolean bitmapHostedByViews(View v, android.graphics.Bitmap target) {
+        if (v == null || target == null) return false;
+        try {
+            if (v instanceof android.widget.ImageView) {
+                android.graphics.drawable.Drawable d = ((android.widget.ImageView) v).getDrawable();
+                if (ipqBitmapOf(d) == target) return true;
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    if (bitmapHostedByViews(g.getChildAt(i), target)) return true;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
     private static void ipqForceArtwork(View dec) {
+        if (isMvDecor(dec) || isMvUiActivity(dec)) {
+            AmLog.i(TAG, "ipq: MV page, keep host artwork state (skip force artwork)");
+            return;
+        }
         forceSheetOpaque(dec);
         View art = findByIdName(dec, "artwork_container");
         View img = findByIdName(dec, "fullplayerSongImage");
@@ -7414,14 +7907,17 @@ public class LandscapeCore {
             if (im.getVisibility() != View.VISIBLE) im.setVisibility(View.VISIBLE);
             if (need && sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) {
                 String cur = ipqSongKey(dec);
-                if (cur.equals(sIpqCoverKey) || sIpqCoverKey == null) {
-                    // 用我们自己的拷贝重新挂上去：AM 的 Bitmap 可能已经被 recycle
-                    im.setImageBitmap(sIpqCoverBmp);
-                    im.setVisibility(View.VISIBLE);
-                    im.setAlpha(1f);
-                    im.invalidate();
-                    AmLog.i(TAG, "ipq: cover restored from cache " + sIpqCoverBmp.getWidth()
-                            + "x" + sIpqCoverBmp.getHeight());
+                if (cur != null && cur.equals(sIpqCoverKey)) {
+                    // 只把自己缓存的拷贝交给宿主 ImageView，绝不把缓存本体共享出去
+                    android.graphics.Bitmap cp = ipqCopyCachedCover();
+                    if (cp != null) {
+                        im.setImageBitmap(cp);
+                        im.setVisibility(View.VISIBLE);
+                        im.setAlpha(1f);
+                        im.invalidate();
+                        AmLog.i(TAG, "ipq: cover restored from cache(copy) " + cp.getWidth()
+                                + "x" + cp.getHeight() + " key=" + cur);
+                    }
                 } else {
                     AmLog.i(TAG, "ipq: cover cache key mismatch cur=" + cur + " old=" + sIpqCoverKey);
                 }
@@ -7448,6 +7944,14 @@ public class LandscapeCore {
         View dec = a.getWindow().getDecorView();
         if (dec == null) return;
         try {
+            // 2.1.8：MV/全屏视频页的 artwork_image 由宿主 F1() 主动隐藏/切换视频层，不能巡逻强行翻出
+            if (isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null) {
+                if (!"mv".equals(sArtPatrolLast)) {
+                    sArtPatrolLast = "mv";
+                    AmLog.i(TAG, "patrol: art skipped (MV/fullscreen page)");
+                }
+                return;
+            }
             if (ipqMotionDriveActive(dec)) {
                 if (!"motion".equals(sArtPatrolLast)) {
                     sArtPatrolLast = "motion";
@@ -7492,7 +7996,12 @@ public class LandscapeCore {
             forceSheetOpaque(dec);
             if (ipqBitmapUnavailable(d, b)) {
                 android.graphics.Bitmap fix = null;
-                if (sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) fix = sIpqCoverBmp;
+                boolean fromCache = false;
+                String curKey = ipqSongKey(dec);
+                if (sIpqCoverKey != null && curKey != null && curKey.equals(sIpqCoverKey)) {
+                    fix = ipqCopyCachedCover();
+                    fromCache = fix != null;
+                }
                 if (fix == null) fix = ipqMediaSessionArt(a);
                 if (fix != null) {
                     iv.setImageBitmap(fix);
@@ -7500,7 +8009,7 @@ public class LandscapeCore {
                     iv.setAlpha(1f);
                     try { iv.setTransitionAlpha(1f); } catch (Throwable ignore) {}
                     AmLog.i(TAG, "patrol: art restored " + fix.getWidth() + "x" + fix.getHeight()
-                            + (fix == sIpqCoverBmp ? " from cache" : " from media session"));
+                            + (fromCache ? " from cache(copy)" : " from media session"));
                 }
             }
         } catch (Throwable t) {
@@ -7582,12 +8091,15 @@ public class LandscapeCore {
 
     private static void forceVisibleChain(View v) {
         if (v == null) return;
+        // 2.1.8：artwork_image 的可见性由宿主 F1() 控制（MV 播放时主动 INVISIBLE），这里绝不翻出来
+        if ("artwork_image".equals(idName(v))) return;
         if (v.getVisibility() != View.VISIBLE) v.setVisibility(View.VISIBLE);
         if (v.getAlpha() < 1f) v.setAlpha(1f);
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
                 View c = g.getChildAt(i);
+                if (c == null || "artwork_image".equals(idName(c))) continue;
                 if (c.getVisibility() != View.VISIBLE) c.setVisibility(View.VISIBLE);
                 if (c.getAlpha() < 1f) c.setAlpha(1f);
             }
@@ -7601,6 +8113,22 @@ public class LandscapeCore {
         if (a == null) return;
         try {
             Object fm = findActivityFragmentManager(a);
+            if (fm == null) return;
+            // 2.1.8-2111：原生队列 fragment 在 PlayerMainFragment 的 childFM 里，
+            // 顶层 FM 遍历抓不到；用已有的递归查找同时兜住原生/合成实例。
+            Object nested = findExistingQueueFragment(fm, 0);
+            Object fvObj = nested == null ? null : fragViewOf(nested);
+            if (fvObj instanceof View) {
+                View nv = (View) fvObj;
+                if (nv.getVisibility() != View.GONE) {
+                    if (sIpqFragViewRef == null || sIpqFragViewRef.get() != nv) {
+                        sIpqFragViewRef = new java.lang.ref.WeakReference<View>(nv);
+                        sIpqFragViewVis = nv.getVisibility();
+                    }
+                    nv.setVisibility(View.GONE);
+                    AmLog.i(TAG, "ipq: nested queue fragment view -> GONE (was " + sIpqFragViewVis + ")");
+                }
+            }
             java.util.List<?> list = findFragmentList(fm);
             if (list == null) return;
             for (Object f : list) {
@@ -7635,6 +8163,192 @@ public class LandscapeCore {
             AmLog.i(TAG, "ipq: queue root hidden " + qr.getClass().getSimpleName()
                     + " " + qr.getWidth() + "x" + qr.getHeight());
         }
+    }
+
+    // ===== 2.1.8-2112：MV/全屏原生队列壳压制 =====
+    private static java.lang.ref.WeakReference<View> sIpqMvHideRootRef;
+    private static View sIpqMvPreDrawDecor;
+    private static android.view.ViewTreeObserver.OnPreDrawListener sIpqMvPreDraw;
+    private static Runnable sIpqMvSuppressTick;
+    private static int sIpqMvSongAttempts = 0;
+    private static int sIpqMvShellHides = 0;
+
+    /** 收集所有可能的原生队列壳根：从每个 queue 锚点（recycler_view_gradients /
+     *  原生 queue_main_content）爬 player_fragments_host 的直接子 View，再加队列
+     *  fragment 自己的 root。这样即使宿主重建出第二个队列 fragment、或旧根还留在
+     *  host 里，也能把可见的那个一起压住。绝不返回 host 本身或包含右栏 col 的祖先。 */
+    private static void ipqMvCollectShellRoots(Activity act, View dec, View col,
+                                               java.util.ArrayList<View> out) {
+        if (dec == null || out == null) return;
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            if (host == null) return;
+            java.util.ArrayList<View> anchors = new java.util.ArrayList<View>();
+            try { collectRaw(dec, "recycler_view_gradients", anchors); } catch (Throwable ignore) {}
+            try { collectRaw(dec, "queue_main_content", anchors); } catch (Throwable ignore) {}
+            View cached = sIpqMvHideRootRef == null ? null : sIpqMvHideRootRef.get();
+            if (cached != null) anchors.add(cached);
+            for (int i = 0; i < anchors.size(); i++) {
+                View a = anchors.get(i);
+                if (a == null || a == host || a == col) continue;
+                if (col != null && (ipqIsAncestor(col, a) || ipqIsAncestor(a, col))) continue;
+                if (findByIdName(a, "player_root") != null) continue;
+                if (!attachedTo(a, dec)) continue;
+                View cur = a;
+                boolean underHost = false;
+                for (int d = 0; d < 14; d++) {
+                    android.view.ViewParent par = cur.getParent();
+                    if (par == host) { underHost = true; break; }
+                    if (!(par instanceof View)) break;
+                    cur = (View) par;
+                }
+                View cand = underHost ? cur : a;
+                if (cand == null || cand == host || cand == col || cand == dec) continue;
+                if (col != null && (ipqIsAncestor(cand, col) || ipqIsAncestor(col, cand))) continue;
+                if (findByIdName(cand, "player_root") != null) continue;
+                if (!out.contains(cand)) out.add(cand);
+            }
+            if (act != null) {
+                try {
+                    Object fm = findActivityFragmentManager(act);
+                    Object nq = fm == null ? null : findExistingQueueFragment(fm, 0);
+                    View fv = nq == null ? null : fragViewOf(nq);
+                    if (fv != null && fv != host && fv != col && fv != dec
+                            && !ipqIsAncestor(fv, col) && !ipqIsAncestor(col, fv)
+                            && findByIdName(fv, "player_root") == null
+                            && attachedTo(fv, dec) && !out.contains(fv)) {
+                        out.add(fv);
+                    }
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private static boolean ipqMvRootAttachedUnderHost(View root, View dec) {
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            if (root == null || host == null || root == host) return false;
+            return attachedTo(root, dec);
+        } catch (Throwable ignore) { return false; }
+    }
+
+    /** 把真正可见的原生队列壳整棵 GONE；返回是否仍有可见壳。 */
+    private static boolean ipqMvSuppressQueueShell(Activity act, View dec, View col, String why) {
+        if (!sIpqMvNativeOpen) return false;
+        boolean visible = false;
+        try {
+            java.util.ArrayList<View> roots = new java.util.ArrayList<View>();
+            ipqMvCollectShellRoots(act, dec, col, roots);
+            for (int i = 0; i < roots.size(); i++) {
+                View root = roots.get(i);
+                if (root == null || !ipqMvRootAttachedUnderHost(root, dec)) continue;
+                if (root.getVisibility() != View.GONE) {
+                    if (root.isShown()) visible = true;
+                    sIpqMvHideRootRef = new java.lang.ref.WeakReference<View>(root);
+                    root.setVisibility(View.GONE);
+                    if (++sIpqMvShellHides <= 16) {
+                        AmLog.i(TAG, "ipq: mv native queue shell -> GONE "
+                                + root.getClass().getSimpleName() + " "
+                                + root.getWidth() + "x" + root.getHeight()
+                                + " parent=" + (root.getParent() instanceof View
+                                ? ((View) root.getParent()).getClass().getSimpleName() : "?")
+                                + " why=" + why);
+                    }
+                }
+            }
+        } catch (Throwable ignore) {}
+        return visible || ipqMvQueueShellVisible(act, dec, col);
+    }
+
+    private static boolean ipqMvQueueShellVisible(Activity act, View dec, View col) {
+        try {
+            java.util.ArrayList<View> roots = new java.util.ArrayList<View>();
+            ipqMvCollectShellRoots(act, dec, col, roots);
+            for (int i = 0; i < roots.size(); i++) {
+                View root = roots.get(i);
+                if (root != null && root.getVisibility() != View.GONE && root.isShown()) return true;
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
+    /** SONG 播放页是否真的回来了（排除被我们藏掉/压制的队列壳里的同名控件）。 */
+    private static boolean ipqMvSongViewVisible(View dec, View col) {
+        try {
+            View host = findByIdName(dec, "player_fragments_host");
+            java.util.ArrayList<View> shells = new java.util.ArrayList<View>();
+            ipqMvCollectShellRoots(null, dec, col, shells);
+            java.util.ArrayList<View> arts = new java.util.ArrayList<View>();
+            try { collectRaw(dec, "artwork_container", arts); } catch (Throwable ignore) {}
+            for (int i = 0; i < arts.size(); i++) {
+                View v = arts.get(i);
+                if (v == null || !v.isShown() || v.getWidth() < 200 || v.getHeight() < 200) continue;
+                if (col != null && ipqIsAncestor(col, v)) continue;
+                if (host != null && !ipqIsAncestor(host, v)) continue;
+                boolean inShell = false;
+                for (int j = 0; j < shells.size(); j++) {
+                    if (shells.get(j) != null && ipqIsAncestor(shells.get(j), v)) { inShell = true; break; }
+                }
+                if (!inShell) return true;
+            }
+            View lyr = findByIdName(dec, "lyrics_main_content");
+            if (lyr != null && lyr.isShown() && lyr.getWidth() > 200 && lyr.getHeight() > 200) return true;
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
+    private static void ipqMvStartSuppress(final Activity act, final int token) {
+        try {
+            if (act == null) return;
+            final View dec = act.getWindow() == null ? null : act.getWindow().getDecorView();
+            if (dec == null) return;
+            ipqMvStopSuppress();
+            sIpqMvPreDrawDecor = dec;
+            sIpqMvPreDraw = new android.view.ViewTreeObserver.OnPreDrawListener() {
+                public boolean onPreDraw() {
+                    if (!sIpqMvNativeOpen || !sIpqMvNativeAttachDone) return true;
+                    if (!sIpqOn && sIpqOv == null) return true;
+                    try {
+                        Activity a = sActivity != null ? sActivity : act;
+                        ipqMvSuppressQueueShell(a, dec,
+                                sIpqCol == null ? null : sIpqCol.get(), "predraw");
+                    } catch (Throwable ignore) {}
+                    return true;
+                }
+            };
+            dec.getViewTreeObserver().addOnPreDrawListener(sIpqMvPreDraw);
+            sIpqMvSuppressTick = new Runnable() {
+                public void run() {
+                    if (!sIpqMvNativeOpen || !sIpqMvNativeAttachDone) return;
+                    if (!sIpqOn && sIpqOv == null) return;
+                    try {
+                        Activity a = sActivity != null ? sActivity : act;
+                        ipqMvSuppressQueueShell(a, dec,
+                                sIpqCol == null ? null : sIpqCol.get(), "tick");
+                    } catch (Throwable ignore) {}
+                    dec.postDelayed(this, 120L);
+                }
+            };
+            dec.postDelayed(sIpqMvSuppressTick, 60L);
+            AmLog.i(TAG, "ipq: mv native shell suppressor armed");
+        } catch (Throwable ignore) {}
+    }
+
+    private static void ipqMvStopSuppress() {
+        try {
+            if (sIpqMvPreDrawDecor != null && sIpqMvPreDraw != null) {
+                android.view.ViewTreeObserver vto = sIpqMvPreDrawDecor.getViewTreeObserver();
+                if (vto != null && vto.isAlive()) vto.removeOnPreDrawListener(sIpqMvPreDraw);
+            }
+            if (sIpqMvPreDrawDecor != null && sIpqMvSuppressTick != null) {
+                sIpqMvPreDrawDecor.removeCallbacks(sIpqMvSuppressTick);
+            }
+        } catch (Throwable ignore) {}
+        sIpqMvPreDraw = null;
+        sIpqMvPreDrawDecor = null;
+        sIpqMvSuppressTick = null;
+        sIpqMvHideRootRef = null;
+        sIpqMvShellHides = 0;
     }
 
     /** 确认左栏真的回到了播放页（大封面在），没回就再调一次 selectPane(SONG)。 */
@@ -7672,6 +8386,15 @@ public class LandscapeCore {
         sIpqFinishArmed = false;
         sIpqOpenAt = android.os.SystemClock.uptimeMillis();
         sIpqPrewarmRestored = false;
+        sIpqMvNativeOpen = false;
+        sIpqMvNativeRestored = false;
+        sIpqMvNativeAttachDone = false;
+        sIpqNativeTries = 0;
+        sIpqMvNativeFragRef = null;
+        sIpqMvSongAttempts = 0;
+        sIpqMvHideRootRef = null;
+        sMvPrewarmOnDemand = false;
+        sMvPrewarmFailedToNative = false;
         // 预热失败不能锁死整个横屏会话：点队列时清掉失败标记，重新异步预热一次。
         if (sPrewarmFailed) {
             AmLog.i(TAG, "ipq: reset failed prewarm on open");
@@ -7700,16 +8423,32 @@ public class LandscapeCore {
         sIpqRepairs = 0;
         sIpqPrewarmWait = false;
         if (!sIpqPrewarmUsed) {
-            // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
-            // AM 左栏保持 SONG 活着，等预热列表长出来再挂进去。
-            sIpqPrewarmWait = true;
-            if (sPrewarmRootRef == null || sPrewarmRootRef.get() == null) {
-                // 绝不能在点击回调里同步建 fragment：慢机上这就是几百毫秒的“卡一下”。
-                ipqDecor.post(new Runnable() {
-                    public void run() { prewarmQueue(a); }
-                });
+            boolean mvExplicit = isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null;
+            if (mvExplicit) {
+                // 2.1.8-2113：MV/全屏页显式点队列直接走 2.1.7 的 amland_prewarm 离屏
+                // 合成队列路径，不切宿主 pane、不动 player_fragments_host 里的当前片段、
+                // 不触发 AM++ 转场。只有这条按需预热真的失败时，才兜底原生 QUEUE pane。
+                sMvPrewarmOnDemand = true;
+                sMvPrewarmFailedToNative = false;
+                sIpqPrewarmWait = true;
+                if (sPrewarmRootRef == null || sPrewarmRootRef.get() == null) {
+                    ipqDecor.post(new Runnable() {
+                        public void run() { prewarmQueue(a, true); }
+                    });
+                }
+                AmLog.i(TAG, "ipq: MV/fullscreen explicit open -> on-demand prewarm (host pane untouched)");
+            } else {
+                // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
+                // AM 左栏保持 SONG 活着，等预热列表长出来再挂进去。
+                sIpqPrewarmWait = true;
+                if (sPrewarmRootRef == null || sPrewarmRootRef.get() == null) {
+                    // 绝不能在点击回调里同步建 fragment：慢机上这就是几百毫秒的“卡一下”。
+                    ipqDecor.post(new Runnable() {
+                        public void run() { prewarmQueue(a); }
+                    });
+                }
+                AmLog.i(TAG, "ipq: prewarm pending, will wait");
             }
-            AmLog.i(TAG, "ipq: prewarm pending, will wait");
         }
         if (sIpqPrewarmUsed) AmLog.i(TAG, "ipq: using prewarm queue");
         if (sWide) widenQueueHost2(a, false);
@@ -7743,8 +8482,19 @@ public class LandscapeCore {
         // 完全不碰 AM 的 SONG/QUEUE pane，不拍快照、不冻屏、不藏左栏。
         if (sIpqPrewarmUsed) setPrewarmVisible(true);
         if (sIpqPrewarmUsed || sIpqPrewarmWait) {
-            AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=" + sIpqPrewarmUsed);
+            if (sIpqPrewarmUsed) {
+                AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=true");
+            } else if (sMvPrewarmOnDemand) {
+                AmLog.i(TAG, "ipq: MV/fullscreen on-demand prewarm pending, panel open");
+            } else {
+                AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=false");
+            }
             ipqOpenFast(a, sIpqOpenToken);
+            return;
+        }
+        if (sIpqMvNativeOpen) {
+            AmLog.i(TAG, "ipq: open path=native (MV/fullscreen explicit) prewarm=false");
+            ipqOpenMvNativeQueue(a, sIpqOpenToken);
             return;
         }
         // 预热不可用时不退回 AM QUEUE / 快照冻屏；宁可这次不开队列。
@@ -7755,6 +8505,16 @@ public class LandscapeCore {
 
     private static boolean sIpqSongAsked;
     private static boolean sIpqPrewarmRestored;
+    /** 2.1.8-2111：MV/全屏页没有主动 prewarm，显式点队列时走原生 QUEUE pane 捕获分支。 */
+    private static boolean sIpqMvNativeOpen;
+    private static boolean sIpqMvNativeRestored;
+    private static boolean sIpqMvNativeAttachDone;
+    private static int sIpqNativeTries;
+    private static java.lang.ref.WeakReference<Object> sIpqMvNativeFragRef;
+    /** 仅当用户显式点击队列时才允许 MV 页按需预热一次；不是 tick 主动预热。 */
+    private static boolean sMvPrewarmOnDemand;
+    /** 2113：按需预热失败转 native 兜底后置真，防止 native 失败又绕回 prewarm 死循环。 */
+    private static boolean sMvPrewarmFailedToNative;
 
     /** 占位字要等列表真的长出第一行再撤，否则会先露出一块空黑，过一秒才"啪"地填满。 */
     /** 原生那条「队列 / 清除」是 AM 自己的分段标题，必须保留。
@@ -7953,14 +8713,27 @@ public class LandscapeCore {
         if (!ipqEnsurePanel(act)) { sIpqOn = false; return; }
         final android.widget.LinearLayout col = sIpqCol == null ? null : sIpqCol.get();
         if (col == null) { sIpqOn = false; return; }
-        // 1.2.15：只认我们自己预热出来的队列列表。绝不再 findByIdName 找原生队列，
-        // 也绝不 amppSelectPane("QUEUE")——那会把 AM 的原生 QUEUE pane 召回来，
-        // 关掉侧栏后它就透明地压在播放页上，露“历史记录/继续播放”。
-        final View rv = sIpqPrewarmUsed
-                ? (sPrewarmRvRef == null ? null : sPrewarmRvRef.get())
-                : null;
+        // 2.1.8-2111：普通页仍只认 prewarm 列表，不走原生 QUEUE pane；
+        // MV/全屏页显式点击时（sIpqMvNativeOpen）才允许从宿主原生队列 pane 捕获。
+        View rv = findInsideNullable(col);
+        if (rv == null && sIpqPrewarmUsed) {
+            rv = sPrewarmRvRef == null ? null : sPrewarmRvRef.get();
+        } else if (rv == null && sIpqMvNativeOpen) {
+            rv = findNativeQueueRv(dec, col);
+        }
         if (rv == null) {
-            AmLog.i(TAG, "ipq: prewarm rv not ready, refuse native fallback");
+            AmLog.i(TAG, "ipq: queue rv not ready prewarm=" + sIpqPrewarmUsed
+                    + " mvNative=" + sIpqMvNativeOpen + " tries=" + sIpqTries);
+            if (sIpqMvNativeOpen && !sIpqPrewarmUsed) {
+                if (sIpqNativeTries++ < 10) {
+                    dec.postDelayed(new Runnable() {
+                        public void run() { ipqAttach(act, token); }
+                    }, 100L);
+                } else {
+                    ipqMvFallbackToPrewarm(act, token, dec, "native queue rv not appeared");
+                }
+                return;
+            }
             if (sPrewarmFailed) {
                 ipqShowQueueError("队列加载失败，请关闭面板后重试");
                 return;
@@ -7991,6 +8764,11 @@ public class LandscapeCore {
         }
         try {
             if (!sIpqPrewarmUsed) {
+            // MV/全屏原生捕获：吸顶条在原生队列 fragment 根视图里，记下 fragment 供搬移。
+            try {
+                Object nq = findExistingQueueFragment(findActivityFragmentManager(act), 0);
+                if (nq != null) sIpqMvNativeFragRef = new java.lang.ref.WeakReference<Object>(nq);
+            } catch (Throwable ignore) {}
             // rv 还挂在原生队列面板里：先藏掉面板内的「历史记录/清除」，并夹紧它的绘制范围
             View panel = rv;
             for (int i = 0; i < 7; i++) {
@@ -8053,6 +8831,7 @@ public class LandscapeCore {
                 // sticky_header_container 里），只搬列表就会把它丢掉。一起搬到列表上面。
                 try {
                     Object qf = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+                    if (qf == null && sIpqMvNativeFragRef != null) qf = sIpqMvNativeFragRef.get();
                     View fv = qf == null ? null : fragViewOf(qf);
                     View sh = fv == null ? null : findRaw(fv, "sticky_header_container");
                     if (sh == null && fv != null) sh = findRaw(fv, "sticky_header_clip_container");
@@ -8154,8 +8933,6 @@ public class LandscapeCore {
                     Method sa = rv.getClass().getMethod("setAdapter", adCls);
                     sa.invoke(rv, new Object[]{null});
                     sa.invoke(rv, ad);
-                    rv.getClass().getMethod("scrollToPosition", Integer.TYPE)
-                            .invoke(rv, 0);
                     int n = (Integer) ad.getClass().getMethod("getItemCount").invoke(ad);
                     AmLog.i(TAG, "ipq: rv adapter rebound items=" + n);
                 }
@@ -8166,6 +8943,12 @@ public class LandscapeCore {
             // 列表抢到手后不要立刻切 SONG：冷启动首开会打断队列页的首次布局/图片绑定。
             // 等侧栏里真的长出第一行再切，等待期间由全屏快照 + 占位字撑住。
             AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight());
+            if (!sIpqPrewarmUsed && sIpqMvNativeOpen) {
+                sIpqMvNativeAttachDone = true;
+                ipqMvSuppressQueueShell(act, dec, col, "capture");
+                ipqMvStartSuppress(act, token);
+                ipqScheduleNativeSongRestore(act, token);
+            }
             styleQueueSections(rv);
             // 1.6.31：每次打开打一行对号日志。退化时把这一行和好的一行并排看，
             // 差在 items / kids / fragView 哪一项，就是漏还的那一处。
@@ -8176,6 +8959,7 @@ public class LandscapeCore {
                 public void run() {
                     try {
                         Object qf = sPrewarmFragRef == null ? null : sPrewarmFragRef.get();
+                        if (qf == null && sIpqMvNativeFragRef != null) qf = sIpqMvNativeFragRef.get();
                         View fv = qf == null ? null : fragViewOf(qf);
                         View sh = sIpqStickyRef == null ? null : sIpqStickyRef.get();
                         AmLog.i(TAG, "diag open#" + diagSeq
@@ -8197,7 +8981,7 @@ public class LandscapeCore {
                         int items = adapterItemCount(rvDiag);
                         String lab = textsOf(rvDiag, 16);
                         if (items <= 3 && lab != null && lab.contains("队列中无音乐")
-                                && sIpqRepairs < 2 && sIpqOn) {
+                                && sIpqRepairs < 2 && sIpqOn && !sIpqMvNativeOpen) {
                             sIpqRepairs++;
                             AmLog.i(TAG, "diag open#" + diagSeq + " DEGENERATE items=" + items
                                     + " -> rebuild #" + sIpqRepairs);
@@ -8452,14 +9236,23 @@ public class LandscapeCore {
                                 || sIpqCol == null || sIpqCol.get() != wcol) return;
                         View ph = wcol.findViewWithTag("ipq_loading");
                         if (ph == null) return;
-                        View rv = sIpqPrewarmUsed && sPrewarmRvRef != null
-                                ? sPrewarmRvRef.get() : findByIdName(dec, "queue_main_content");
+                        View rv;
+                        if (sIpqPrewarmUsed && sPrewarmRvRef != null) {
+                            rv = sPrewarmRvRef.get();
+                        } else if (sIpqMvNativeOpen) {
+                            rv = findNativeQueueRv(dec, wcol);
+                        } else {
+                            rv = null;
+                        }
                         int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
                         int items = rv == null ? 0 : ipqAdapterCount(rv);
+                        boolean nativeInPanel = !sIpqPrewarmUsed && sIpqMvNativeOpen
+                                && rv != null && rv.getParent() == wcol;
                         AmLog.i(TAG, "ipq: watchdog prewarmReady=" + sPrewarmReady
-                                + " used=" + sIpqPrewarmUsed + " rv=" + (rv != null)
+                                + " used=" + sIpqPrewarmUsed + " mvNative=" + sIpqMvNativeOpen
+                                + " rv=" + (rv != null)
                                 + " rows=" + rows + " items=" + items);
-                        if (rv != null && (rows > 0 || items > 0)) {
+                        if (rv != null && (rows > 0 || items > 0 || nativeInPanel)) {
                             ipqRemovePlaceholder(wcol);
                             if (sIpqPrewarmUsed) ipqFinishRestorePrewarm(dec);
                         } else {
@@ -8554,6 +9347,7 @@ public class LandscapeCore {
     private static void ipqPreHideForRotation() {
         if (!sIpqOn && sIpqOv == null && sIpqCol == null) return;
         boolean wasOpen = sIpqOn;
+        ipqMvStopSuppress();
         sIpqOpenToken++;
         sIpqOn = false;
         sQueueOpen = false;
@@ -8641,6 +9435,8 @@ public class LandscapeCore {
 
     private static void closeIpqNow(boolean prewarm, boolean paneAlready, int closeToken) {
         final Boolean lyricsWant = sLyricsBeforeQueue;
+        final boolean wasMvNative = sIpqMvNativeOpen;
+        final boolean wasMvOnDemand = sMvPrewarmOnDemand;
         final View decNow = sActivity == null ? null : sActivity.getWindow().getDecorView();
         // 先不揭真实左栏、也不撤快照：这一刻 AM 往往还是 QUEUE，揭开会露出队列页左半边。
         // ipqReassertSong 里会等 pane 真变 SONG 后再 ipqShowLiveLeft + ipqUnfreeze。
@@ -8692,11 +9488,14 @@ public class LandscapeCore {
             }
             setPrewarmVisible(false);
             View qr = sIpqQRootRef == null ? null : sIpqQRootRef.get();
-            // 1.6.31：这里原来先把 ref 清空、再在下面那一段“还可见性”，所以那段永远不执行，
-            // 队列根关掉后一直停在 INVISIBLE——AM 自己的队列页也会跟着不见。
-            // 改成先还原、再丢引用；防误露靠 ipqHideQueueFragment 把 fragment view GONE。
+            // 2.1.8-2112：MV/全屏原生队列路径关闭时绝不能先把队列根还原 VISIBLE——
+            // 宿主此刻已经回到 SONG，把旧队列壳还原就会把原生队列页重新露出来。
+            // 只在普通 prewarm/旧路径保持原来的还原行为。
             if (qr != null) {
-                if (sIpqQRootVis >= 0) {
+                if (wasMvNative) {
+                    qr.setVisibility(View.GONE);
+                    AmLog.i(TAG, "ipq: mv native queue root kept GONE on close");
+                } else if (sIpqQRootVis >= 0) {
                     if (qr.getVisibility() != sIpqQRootVis) qr.setVisibility(sIpqQRootVis);
                     AmLog.i(TAG, "ipq: queue root restored vis=" + sIpqQRootVis);
                 } else {
@@ -8712,8 +9511,13 @@ public class LandscapeCore {
             try {
                 View fv = sIpqFragViewRef == null ? null : sIpqFragViewRef.get();
                 if (fv != null && sIpqFragViewVis >= 0) {
-                    fv.setVisibility(sIpqFragViewVis);
-                    AmLog.i(TAG, "ipq: queue fragment view restored " + sIpqFragViewVis);
+                    if (wasMvNative) {
+                        fv.setVisibility(View.GONE);
+                        AmLog.i(TAG, "ipq: mv native queue fragment view kept GONE on close");
+                    } else {
+                        fv.setVisibility(sIpqFragViewVis);
+                        AmLog.i(TAG, "ipq: queue fragment view restored " + sIpqFragViewVis);
+                    }
                 }
             } catch (Throwable ignore) {}
             sIpqFragViewRef = null;
@@ -8726,8 +9530,22 @@ public class LandscapeCore {
             // ipqDropFreeze 只在确认 SONG 后做；这里先保留快照，避免露出 QUEUE 左栏。
             // 1.2.19：不只是把队列根 INVISIBLE，还要把原生队列 fragment 的 view 也 GONE。
             // 1.2.15 录屏里 2.0s 左侧“继续播放”就是它晚一拍又露出来。
+            if (wasMvNative) {
+                try {
+                    ipqMvSuppressQueueShell(sActivity, decNow,
+                            sIpqCol == null ? null : sIpqCol.get(), "close");
+                } catch (Throwable ignore) {}
+            }
             ipqHideQueueFragment(sActivity);
             ipqHideQueueRoot(decNow);
+            ipqMvStopSuppress();
+            if (wasMvOnDemand && !wasMvNative) {
+                // MV 页的按需预热用完即回收，别把 amland_prewarm 合成 fragment 留到下一次播放/封面周期。
+                try { dropPrewarmFragment(); } catch (Throwable ignore) {}
+                sPrewarmReady = false;
+                sPrewarmFailed = false;
+                AmLog.i(TAG, "ipq: mv on-demand prewarm released on close");
+            }
             restoreFloatButtons();
             ensureTapProxy(sActivity);
             AmLog.i(TAG, "ipq: closed");
@@ -8747,6 +9565,13 @@ public class LandscapeCore {
         sIpqSongAsked = false;
         sIpqPrewarmUsed = false;
         sIpqPrewarmRestored = false;
+        sIpqMvNativeOpen = false;
+        sIpqMvNativeRestored = false;
+        sIpqMvNativeAttachDone = false;
+        sIpqNativeTries = 0;
+        sIpqMvNativeFragRef = null;
+        sMvPrewarmOnDemand = false;
+        sMvPrewarmFailedToNative = false;
         sQueueOpen = false;
         sIpqFinishScheduled = false;
         sIpqFinishArmed = false;
@@ -8959,7 +9784,7 @@ public class LandscapeCore {
         // 2.1.7：横屏会话/转场/黑幕未撤期间，即使 sSheetKnown=false（MV 视频封面页 7.1.0 上
         // onSheetCall 可能一次都不来）也必须每个 tick 都跑：否则 state=-1 的播放页永远装不上
         // 队列点击代理和圆角面板，转场中的轮询/黑幕也收不到尾。
-        if (sWant || mode() || sAppliedLandscape || sEntering || sReturnTransition || sRestoring) return true;
+        if (sWant || sAppliedLandscape || sEntering || sReturnTransition || sRestoring) return true;
         if (!sSheetKnown) {
             // 2.0.1：冷启动停在主页、从没打开过播放页时，onSheetCall 一次都不来，sSheetKnown 永远是 false。
             // 旧写法这里直接 return true → 主页每 1.5s 照样全树扫描（findBehavior→scanBehavior、walkFm
@@ -9057,34 +9882,38 @@ public class LandscapeCore {
             sLastLoggedState = readState;
         }
         // 2.1.1：歌词页的播放 sheet 是收起态 state=4，但歌词 Fragment 仍挂窗，属于播放页内。
-        boolean lyricsPage = readState == SHEET_COLLAPSED && hasAttachedLyricsFragment(activity);
-        // 2.1.7：MV 视频封面页在 7.1.0 上 BottomSheetBehavior#getState 不可用，readState 恒为 -1，
-        // 但 PlayerMainFragment 仍挂窗（日志 15:10:20 tick: activePlayerPage=true）。以前这里直接
-        // return，下面的 uiTweak/queueTweak 全被跳过，横屏开队列既没代理也没圆角面板。
-        // 只在宿主明确标记为 MV（PlayerMainFragment.M 为 MusicVideo/UploadedVideo）时按播放页内兜底，
-        // 不再无条件把 state=-1 + PlayerMainFragment 都放进来。
-        String mvMarker = (readState < 0 && playerPage) ? mvPlaybackMarker(activity) : null;
-        boolean unknownPlayerPage = mvMarker != null;
-        boolean inPlayer = isPlayerState(readState) || lyricsPage || unknownPlayerPage;
-        boolean playerCtx = playerPage || lyricsPage;
+        // 2.1.8 rev3：所有“是否在播放页”的判断都必须基于播放页前台可见，不只看 fragment attached。
+        boolean playerVisible = isPlayerPageForegroundVisible(activity);
+        boolean lyricsPage = readState == SHEET_COLLAPSED && playerVisible && hasAttachedLyricsFragment(activity);
+        // 2.1.8：mvMarker 只用来识别“MV 页”（决定是否跳过巡逻/预热/pane guard/自动横屏、使用最小队列修补）；
+        // “保持横屏”彻底解耦为 keepContext：state 3/4/6 且播放页前台可见、state<0 且前台可见，
+        // 或顶层 FullScreenVideoActivity；静态封面/歌词/暂停/缓冲都算播放器上下文。
+        // 裸退回主页后 fragment 可能仍 attached 但页面不可见，此时不能把隐藏的 MV 页当播放页。
+        String mvMarker = (playerPage && playerVisible) ? mvPlaybackMarker(activity) : null;
+        boolean mvPage = mvMarker != null;
+        boolean fullVideo = isFullScreenVideoActivity(activity);
+        boolean keepContext = shouldKeepLandscapeContext(activity);
+        boolean mvLandscape = mvPage && (sWant || mode()) && isLandscapeScreen(activity);
+        boolean inPlayer = (playerVisible && isPlayerState(readState)) || lyricsPage || mvPage;
+        boolean playerCtx = (playerPage && playerVisible) || lyricsPage;
         if (lyricsPage != sLastLyricsPageActive) {
             sLastLyricsPageActive = lyricsPage;
             if (lyricsPage) AmLog.i(TAG, "tick: state=4 lyrics page visible -> in player");
             else AmLog.i(TAG, "tick: lyrics page no longer visible -> left lyrics page");
         }
-        if (unknownPlayerPage != sLastUnknownPlayerPage) {
-            sLastUnknownPlayerPage = unknownPlayerPage;
-            if (unknownPlayerPage) {
+        if (mvPage != sLastUnknownPlayerPage) {
+            sLastUnknownPlayerPage = mvPage;
+            if (mvPage) {
                 View decMv = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
                 View vsMv = findByIdName(decMv, "video_surface");
-                AmLog.i(TAG, "tick: state=-1 MV marker=" + mvMarker
+                AmLog.i(TAG, "tick: MV page marker=" + mvMarker + " state=" + readState
                         + " video_surface=" + (vsMv != null ? "1" : "0")
-                        + " -> in player (queue proxy enabled)");
+                        + " -> MV page (queue proxy enabled, heavy tweaks skipped)");
             } else if (readState < 0) {
-                AmLog.i(TAG, "tick: state=-1 non-MV player page -> keep old behavior");
+                AmLog.i(TAG, "tick: state=-1 player page marker unmatched -> keep context only, heavy tweaks skipped");
             }
         }
-        if (readState < 0 && !unknownPlayerPage) {
+        if (readState < 0 && !mvPage && !keepContext) {
             // 2.0.1：未知态（退横屏/回主页时 sSheetKnown 被清掉、getState 又不可用）以前直接 return，
             // sGrace 永远清不掉 → 之后每个 tick 都越过门控跑重活，而且 detachFreezeGate 恒真，
             // 主页每个 ViewGroup 脱窗都做快照+反射重派 → 「退出重进又卡」（16:58 日志实录）。
@@ -9092,9 +9921,24 @@ public class LandscapeCore {
                 sGrace = false;
                 AmLog.i(TAG, "resume -> no player page (state=-1)");
             }
+            // 2.1.8 rev3：裸退回主页后宿主可能读不到 state（-1）且播放页已不可见；
+            // 这里也累计离页，避免因为早退把横屏挂死（真实 MV 页 playerVisible=true，不会走到这里）。
+            if (sWant && mode() && playerPage && !playerVisible
+                    && nowMs - sEnterAtMs > 3000L) {
+                sOutStreak++;
+                AmLog.i(TAG, "out of player streak=" + sOutStreak + " (state=-1 player hidden)");
+                if (sOutStreak >= 2) {
+                    sOutStreak = 0;
+                    if (sWant && mode()) {
+                        AmLog.i(TAG, "leave player (state=-1 hidden) -> schedule rotate back");
+                        scheduleLeave(readState);
+                    }
+                }
+            }
             return;
         }
         if (playerCtx && !settling && !menuNow && mode() && inPlayer
+                && !mvPage && !fullVideo
                 && nowMs - sArtPatrolAt > 900) {
             sArtPatrolAt = nowMs;
             ipqPatrolArtwork(activity);
@@ -9102,7 +9946,8 @@ public class LandscapeCore {
         // 1.6.47：面板没开的时候，横屏里右栏露出 AM 原生队列是"pane 残留"。
         // 触发路径很固定：切后台 -> 我们按裸退流程转竖屏 -> 再转回横屏，AM 把上次的 QUEUE 选择恢复了。
         // 这里做一次有节制的纠正：1.2s 一次，最多 4 次，回到 SONG 就清零。
-        if (playerCtx && !settling && mode() && sWant && !sIpqOn && inPlayer) {
+        if (playerCtx && !settling && mode() && sWant && !sIpqOn && inPlayer
+                && !mvPage && !fullVideo) {
             if (nowMs - sPaneGuardAt > 1200L) {
                 sPaneGuardAt = nowMs;
                 String pane = null;
@@ -9123,11 +9968,14 @@ public class LandscapeCore {
             }
         }
         if (sHoldUntilMs > nowMs && mode() && sWant) {
-            if (playerCtx && !menuNow && inPlayer) {
+            if (mvLandscape && !menuNow) {
+                uiTweakMvLandscape(activity);
+                queueTweakMvLandscape(activity);
+            } else if (playerCtx && !menuNow && inPlayer && !mvPage && !fullVideo) {
                 uiTweak(activity);
                 queueTweak(activity);
             }
-            if (activity.getRequestedOrientation() != LANDSCAPE && nowMs - sLandscapeAtMs > 800) {
+            if (!fullVideo && activity.getRequestedOrientation() != LANDSCAPE && nowMs - sLandscapeAtMs > 800) {
                 AmLog.i(TAG, "hold -> re-ensure landscape (state=" + readState + ")");
                 setLandscape(activity);
             }
@@ -9139,17 +9987,26 @@ public class LandscapeCore {
                 sGrace = false;
                 sOutStreak = 0;
                 AmLog.i(TAG, "resume -> still in player, keep landscape");
-                ensureTapProxy(activity);
+                if (mvLandscape) {
+                    uiTweakMvLandscape(activity);
+                    queueTweakMvLandscape(activity);
+                } else if (!mvPage && !fullVideo) ensureTapProxy(activity);
                 if (sIpqOn && !ipqAlive()) {
                     AmLog.i(TAG, "resume: queue panel lost (view tree rebuilt)");
                     resetStaleAfterDecorChange(activity.getWindow().getDecorView());
                 }
                 boolean md = mode();
-                if (md && sWant && activity.getRequestedOrientation() != LANDSCAPE
+                if (md && sWant && !fullVideo && activity.getRequestedOrientation() != LANDSCAPE
                         && SystemClock.uptimeMillis() - sLandscapeAtMs > 1000) {
                     AmLog.i(TAG, "resume -> re-ensure landscape");
                     setLandscape(activity);
                 }
+                return;
+            }
+            if (keepContext) {
+                sGrace = false;
+                sOutStreak = 0;
+                AmLog.i(TAG, "resume -> player context (state=" + readState + "), keep landscape");
                 return;
             }
             if (graceAge < 1500) {
@@ -9161,10 +10018,19 @@ public class LandscapeCore {
         if (inPlayer && playerCtx) {
             sLastExpandedMs = SystemClock.uptimeMillis();
             sWasExpanded = true;
+            sOutStreak = 0;
             if (!sFrameWatching) startFrameWatch();
             if (!menuNow) {
-                uiTweak(activity);
-                queueTweak(activity);
+                if (mvPage) {
+                    // 2.1.8：MV 页只做轻量 UI 间距（音量条/播放行/徽标）+ 最小队列修补，不跑歌词重排等重活
+                    if (mvLandscape) {
+                        uiTweakMvLandscape(activity);
+                        queueTweakMvLandscape(activity);
+                    }
+                } else if (!fullVideo) {
+                    uiTweak(activity);
+                    queueTweak(activity);
+                }
             }
         }
         boolean mode = mode();
@@ -9187,7 +10053,8 @@ public class LandscapeCore {
         // 结果用户点三点菜单的瞬间整屏带菜单一起翻成横屏，观感像 bug。
         // 现在改由本函数在 tick 里拿到 Activity（ActivityThread）后自己转，
         // 万一菜单先出现，就等菜单关掉再转。
-        if (playerCtx && inPlayer && mode && sArmed && !menuOpenNow()) {
+        if (playerCtx && inPlayer && mode && sArmed && !menuOpenNow()
+                && !mvPage && !fullVideo) {
             sOutStreak = 0;
             if (!sWant) {
                 AmLog.i(TAG, "enter player -> landscape");
@@ -9206,7 +10073,7 @@ public class LandscapeCore {
         // 1.5.2：这里必须用 isPlayerState。旧代码写 readState == LANDSCAPE(=6)，
         // state 3（展开）会一路走到 sOutStreak++，日志实录「out of player streak=5 state=3」
         // —— 人在播放页里被判成已离开，接着 scheduleLeave + 回竖屏。
-        if (inPlayer || readState == 2 || readState == 1) {
+        if (inPlayer || keepContext || readState == 2 || readState == 1) {
             return;
         }
         sOutStreak++;
@@ -9275,8 +10142,15 @@ public class LandscapeCore {
                 } catch (Throwable t) {
                     return;
                 }
-                boolean lyricsSt = st == SHEET_COLLAPSED && hasAttachedLyricsFragment(a);
-                if (isPlayerState(st) || lyricsSt || st < 0) {
+                // 2.1.8 rev3：必须仍在播放器上下文（前台可见的播放页/全屏 MV 页）才取消；
+                // 裸退到主页/迷你条后 fragment 仍 attached 但页面不可见，即使 state=4 或 -1 也要放行回竖屏。
+                if (shouldKeepLandscapeContext(a)) {
+                    AmLog.i(TAG, "leave canceled: still in player context (state=" + st + ")");
+                    return;
+                }
+                boolean fg = isPlayerPageForegroundVisible(a);
+                boolean lyricsSt = st == SHEET_COLLAPSED && fg && hasAttachedLyricsFragment(a);
+                if ((isPlayerState(st) && fg) || lyricsSt) {
                     AmLog.i(TAG, "leave canceled: still in player (state=" + st + (lyricsSt ? " lyrics" : "") + ")");
                     return;
                 }
@@ -9313,6 +10187,10 @@ public class LandscapeCore {
             return;
         }
         Activity a = sActivity;
+        if (shouldKeepLandscapeContext(a)) {
+            AmLog.i(TAG, "leave aborted: still in player context -> keep landscape");
+            return;
+        }
         sWant = false;
         sArmed = false;
         sOutStreak = 0;
@@ -9336,14 +10214,16 @@ public class LandscapeCore {
     private static void quickLeaveCheck() {
         Activity a = sActivity;
         if (a == null || !sWant || !mode()) return;
+        if (shouldKeepLandscapeContext(a)) return;
         int st;
         try {
             st = readState(findBehavior(a));
         } catch (Throwable t) {
             return;
         }
-        if (isPlayerState(st) || st < 0) return;
-        if (st == SHEET_COLLAPSED && hasAttachedLyricsFragment(a)) return;
+        boolean fg = isPlayerPageForegroundVisible(a);
+        if ((isPlayerState(st) && fg) || st < 0 && fg) return;
+        if (st == SHEET_COLLAPSED && fg && hasAttachedLyricsFragment(a)) return;
         scheduleLeave(st);
     }
 
@@ -9665,30 +10545,41 @@ public class LandscapeCore {
         try {
             View decor = a.getWindow() == null ? null : a.getWindow().getDecorView();
             if (decor == null) return;
+            boolean mvPage = isMvDecor(decor);
             View v = findByIdName(decor, "artwork_image");
             if (!(v instanceof android.widget.ImageView)) {
                 v = findByIdName(decor, "fullplayerSongImage");
             }
             android.graphics.Bitmap bmp = null;
-            if (v instanceof android.widget.ImageView) {
-                bmp = ipqBitmapOf(((android.widget.ImageView) v).getDrawable());
+            boolean fromArtwork = false;
+            if (!mvPage && v instanceof android.widget.ImageView) {
+                android.widget.ImageView iv = (android.widget.ImageView) v;
+                // 2.1.8：只从实际可见的封面层取图，MV 页/隐藏封面不取，避免抓到占位灰图
+                if (iv.getVisibility() == View.VISIBLE && iv.getAlpha() >= 0.5f) {
+                    bmp = ipqBitmapOf(iv.getDrawable());
+                    fromArtwork = bmp != null && !bmp.isRecycled();
+                }
             }
-            if (bmp == null && sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) {
+            if (!fromArtwork && sIpqCoverBmp != null && !sIpqCoverBmp.isRecycled()) {
                 bmp = sIpqCoverBmp;
             }
             if (bmp != null && !bmp.isRecycled()) {
                 sRotationCoverColor = coverAverageColor(bmp);
-                // 1.2.13：把当前封面复制一份，新 Activity 的 artwork 空窗可以直接补，不等 AM 重新加载。
-                try {
-                    android.graphics.Bitmap copy = bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
-                    if (copy != null) {
-                        if (sIpqCoverBmp != null && sIpqCoverBmp != copy && !sIpqCoverBmp.isRecycled()) {
-                            sIpqCoverBmp.recycle();
+                // 1.2.13 / 2.1.8：只在自己抓到页面封面时更新缓存；缓存本体只留副本，校验宿主未引用旧图后才 recycle
+                if (fromArtwork) {
+                    try {
+                        android.graphics.Bitmap copy = bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                        if (copy != null) {
+                            android.graphics.Bitmap old = sIpqCoverBmp;
+                            sIpqCoverBmp = copy;
+                            sIpqCoverKey = ipqSongKey(decor);
+                            if (old != null && old != copy && !old.isRecycled()
+                                    && !bitmapHostedByViews(decor, old)) {
+                                old.recycle();
+                            }
                         }
-                        sIpqCoverBmp = copy;
-                        sIpqCoverKey = null;
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
             } else {
                 sRotationCoverColor = 0xFF1B1B1D;
