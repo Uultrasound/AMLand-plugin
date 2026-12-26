@@ -93,6 +93,16 @@ public class LandscapeCore {
     private static boolean sLastUnknownPlayerPage = false;
     private static boolean sWant = false;
     private static boolean sAppliedLandscape = false;
+    // 2.2.0.3 local: MV on-demand queue prewarm flips shared facade enum state
+    // (qxf.a0=QUEUE) and the host stops updating the MV TextureView. Snapshot
+    // facade enum fields before creating the synthetic fragment and restore them.
+    private static java.util.ArrayList<Object[]> sFacadeEnumSnapshot;
+    // 2.2.0.3 local: multi-window rotation does not recreate the Activity, so the
+    // host/AM++ tablet layout and blur background are never rebuilt (black bg in
+    // small-window landscape, disordered portrait after leaving it). Recreate
+    // once per multi-window landscape entry and once on the way back.
+    private static boolean sMultiLandRecreated = false;
+    private static long sLastMultiRecreateAtMs = 0L;
     // 1.2.9：旋转前抓一张旧窗口快照，新 Activity 首帧先盖上去，避免 AM 灰底/背景空窗露出来。
     private static android.graphics.Bitmap sRotationSnapshot;
     /** 1.2.12：不画旧帧，只取封面主色/渐变色，在新 Activity 上铺一层纯色遮灰。 */
@@ -123,10 +133,18 @@ public class LandscapeCore {
     private static android.graphics.drawable.Drawable.ConstantState sFrostState;
     private static String sFrostStateKey = "";
     private static String sFrostApplyKey = "";
+    /** 2.2.0.7 local: song identity last surface-rebound / last seen in MV landscape. */
+    private static String sLastMvRebindSongKey = "";
+    private static String sLastMvLandscapeSongKey = "";
     /** 1.6.43：面板开着时的轻量轮询——盯封面 drawable 的换代，换歌就立刻换材质。 */
     private static Runnable sFrostPollRunnable;
     private static int sFrostSrcId = Integer.MIN_VALUE;
     private static long sFrostPendingAt = 0;
+    /** 2.2.0.18 local: last frosted-switch attempt, for retry backoff. */
+    private static long sFrostLastTryAt = 0;
+    /** 2.2.0.19 local: last video_surface frame seen by FrameTap. */
+    private static long sMvFrameAt = 0;
+    private static int sMvFrameSeq = 0;
     /** 1.6.44：正在把 RecyclerView 从预热容器搬进侧栏。窗口期内屏蔽它的 onDetachedFromWindow。 */
     private static volatile boolean sIpqMovingRv = false;
     private static boolean sRvShieldInstalled = false;
@@ -772,7 +790,7 @@ public class LandscapeCore {
 
     static void init(final String pkg, final ClassLoader classLoader) throws Exception {
         if (TARGET_PKG.equals(pkg)) {
-            AmLog.i(TAG, "AMLand core loaded");
+            AmLog.i(TAG, "AMLand core loaded local=2.2.0.26");
             try {
                 if (sAppCtx == null) {
                     sAppCtx = io.github.uultrasound.amland.plugin.compat.Env.context().getApplication();
@@ -952,6 +970,19 @@ public class LandscapeCore {
                             } catch (Throwable ignored) {
                             }
                             if (finishing) {
+                                // 2.2.0.1 本地修复：finishing 的是宿主全屏视频 Activity、且横屏会话仍在
+                                // （sWant && mode）时，退出全屏只是回到横屏播放页，不是离开播放页。
+                                // 旧逻辑无条件清 mode/sWant 并 forcePortrait(req=-1 不触发旋转)，
+                                // 造成画面仍横屏、菜单显示已关闭、回竖屏要点两次。此处保留会话直接返回；
+                                // 主 Activity finishing（退主页/关应用）仍走下面的重置。
+                                if (LandscapeCore.isFullScreenVideoActivity(activity)
+                                        && LandscapeCore.sWant && LandscapeCore.mode()) {
+                                    AmLog.i(LandscapeCore.TAG,
+                                            "fullscreen activity finishing -> keep landscape session"
+                                                    + " (want=" + LandscapeCore.sWant
+                                                    + " mode=" + LandscapeCore.mode() + ")");
+                                    return;
+                                }
                                 AmLog.i(LandscapeCore.TAG, "activity finishing -> reset portrait before destroy");
                                 LandscapeCore.resetLyrics(activity);
                                 // 2.0.1：横屏是一次性的，开关随会话结束一起关掉，下次点菜单才是从「已关闭」->「已开启」。
@@ -1962,8 +1993,15 @@ public class LandscapeCore {
             boolean settling = sOrientationChangedAtMs > 0
                     && nowUi - sOrientationChangedAtMs < 300L;
             tuneAudioBadge(a, true);
-            if (!settling) {
-                tuneLandscapeSpacing(a, true);
+            // 2.2.0.4 local: MV landscape controls were misplaced by the
+            // SongColumn spacing offsets (geom controlDy=18 rowDy=28
+            // modeDy=46 volumeDy=67 on 3168x1440), while multi-window -
+            // where spacing is skipped - had correct button positions.
+            // Skip spacing on the MV page entirely; undo any offsets a
+            // previous ordinary-song landscape session left behind.
+            if (!sSpacingOrigTy.isEmpty()) {
+                restorePortraitLayout("mv-spacing-skip");
+                AmLog.i(TAG, "mv landscape spacing skipped (offsets restored)");
             }
         } catch (Throwable t) {
             AmLog.e(TAG, "uiTweakMvLandscape FAILED", t);
@@ -2329,13 +2367,562 @@ public class LandscapeCore {
         return p[1] - t;
     }
 
+    private static void applySpacingTy(View v, float ty) {
+        if (v == null) return;
+        if (!sSpacingOrigTy.containsKey(v)) sSpacingOrigTy.put(v, v.getTranslationY());
+        if (Math.abs(v.getTranslationY() - ty) > 0.5f) v.setTranslationY(ty);
+    }
+
+    /** 2.2.0.2 local: undo spacing translations + tap proxy when leaving landscape.
+     *  Full-screen rotation recreates views, but multi-window does not: without this the
+     *  portrait small-window player keeps landscape offsets and looks disordered. */
+    private static void restorePortraitLayout(String why) {
+        try {
+            int n = 0;
+            for (java.util.Map.Entry<View, Float> e
+                    : new java.util.ArrayList<java.util.Map.Entry<View, Float>>(
+                            sSpacingOrigTy.entrySet())) {
+                View v = e.getKey();
+                if (v != null && Math.abs(v.getTranslationY() - e.getValue()) > 0.5f) {
+                    v.setTranslationY(e.getValue());
+                    n++;
+                }
+            }
+            sSpacingOrigTy.clear();
+            View pv = sQProxyRef == null ? null : sQProxyRef.get();
+            boolean proxyRemoved = false;
+            if (pv != null && pv.getParent() instanceof ViewGroup) {
+                ((ViewGroup) pv.getParent()).removeView(pv);
+                proxyRemoved = true;
+            }
+            sQProxyRef = null;
+            View cb = sQBtnComment == null ? null : sQBtnComment.get();
+            if (cb != null && cb.getTranslationX() != 0f) cb.setTranslationX(0f);
+            sSpacingSig = 0;
+            sSpacingFallbackActive = false;
+            sAppliedHostRef = null;
+            sAppliedVolumeRef = null;
+            sAppliedControlDy = Float.MIN_VALUE;
+            sAppliedVolumeDy = Float.MIN_VALUE;
+            AmLog.i(TAG, "portrait layout restore why=" + why + " tyRestored=" + n
+                    + " proxyRemoved=" + proxyRemoved);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "portrait layout restore FAILED why=" + why, t);
+        }
+    }
+
+    /** 2.2.0.2 local: after MV queue close / landscape entry, nudge host video and
+     *  background layers to redraw; logs their state so a freeze/black bg is diagnosable. */
+    /** 2.2.0.6 local: after MV queue close, detach/reattach video_surface at
+     *  the same parent/index/layoutParams to force the host TextureView
+     *  listener to rebind its producer. Alpha pulse/invalidate (.2-.4) never
+     *  revived the frozen frame; exit-landscape Activity recreate did, which
+     *  is exactly a surface detach/attach cycle. Only on queue close, only
+     *  when the surface is available; logs avail before/after. */
+    /** 2.2.0.7 local: stable song identity (title|artist) for MV session tracking. */
+    private static String mvSongKey(Activity a) {
+        try {
+            if (a == null || a.getWindow() == null) return "";
+            String k = ipqSongKey(a.getWindow().getDecorView());
+            return k == null ? "" : k;
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
+    /** 2.2.0.7 local: first queue open of a new MV song freezes because the
+     *  synthetic prewarm fragment creation (or a fresh MV surface after a
+     *  track switch) stops the host feeding video_surface; reuse opens of
+     *  the same song do not freeze (2.2.0.6 log: open#1 froze, open#2-9
+     *  fine, first cardigan open froze again). If this song was never
+     *  surface-rebound, rebind right after the panel opens so it recovers
+     *  while the queue is still open, not only on close. */
+    private static void maybeRebindOnMvQueueOpen(Activity a, String why) {
+        try {
+            String key = mvSongKey(a);
+            if (key.length() == 0 || key.equals(sLastMvRebindSongKey)) {
+                AmLog.i(TAG, "mv queue-open rebind skip why=" + why + " key=" + key
+                        + " last=" + sLastMvRebindSongKey);
+                return;
+            }
+            AmLog.i(TAG, "mv queue-open rebind schedule why=" + why + " key=" + key
+                    + " last=" + sLastMvRebindSongKey);
+            refreshMvSurfaceAndBackground(a, "queue-open-first");
+            // 2.2.0.20 local: pass the real why through. Hard-coding
+            // "queue-open-first" here meant rebindMvSurface never saw
+            // "prewarm-ready", so its 50ms fast delay never applied and
+            // the 250ms default ran (2026-12-26 14:20 log: schedule
+            // 36.678 -> detach 36.944, frame gap=298ms).
+            rebindMvSurface(a, why);
+        } catch (Throwable t) {
+            AmLog.e(TAG, "mv queue-open rebind FAILED why=" + why, t);
+        }
+    }
+
+    /** 2.2.0.7 local: switching MV in landscape leaves the host background
+     *  (blur_target) visible/full-size but painting black; invalidate and
+     *  requestLayout (queue-close refresh in 2.2.0.6) did not revive it.
+     *  Detach/reattach blur_target at the same parent/index/layoutParams to
+     *  force the host BlurTarget to recapture, and nudge the gradients.
+     *  Background only: video_surface is not touched here. */
+    private static void rebindMvBackground(final Activity a, final String why) {
+        if (a == null || a.getWindow() == null) return;
+        final View dec = a.getWindow().getDecorView();
+        if (dec == null) return;
+        long[] ds = new long[]{900L, 2000L};
+        for (int i = 0; i < ds.length; i++) {
+            final long delay = ds[i];
+            dec.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        View bt = findByIdName(dec, "blur_target");
+                        View gr = findByIdName(dec, "top_and_bottom_gradients");
+                        // 2.2.0.9: the actual player background is
+                        // background_layers (media plugin profile), not
+                        // blur_target; refresh it too, still no detach.
+                        View bl = findByIdName(dec, "background_layers");
+                        String before = "blur_target=" + (bt == null ? "null"
+                                : bt.getVisibility() + "/" + bt.getAlpha() + "/"
+                                        + bt.getWidth() + "x" + bt.getHeight())
+                                + " gradients=" + (gr == null ? "null"
+                                : gr.getVisibility() + "/" + gr.getAlpha() + "/"
+                                        + gr.getWidth() + "x" + gr.getHeight());
+                        // 2.2.0.8 local: detach/reattach blur_target did not
+                        // revive the black background (2.2.0.7 log rebound=true
+                        // twice, still black) and each detach triggered the
+                        // media plugin player_background rebuild. Refresh only;
+                        // the black-bg fix is media 1.4.2.33 artist-freeze gate.
+                        boolean rebound = false;
+                        // 2.2.0.14: diagnostic only. Full-screen
+                        // invalidate/requestLayout at +900/+2000ms
+                        // forced blur recomposites and contributed to
+                        // the ~2s queue-open frame drop; it never
+                        // revived a black background in .7-.13 logs.
+                        // 2.2.0.11 local: queue-switch MV->MV still paints
+                        // black (2026-12-26 12:14 log: background refresh
+                        // +900/+2000 layers visible/full-size, screenshot
+                        // pure black; direct landscape entry on the same
+                        // song was fine, media .34 shader rebuild did not
+                        // fire on this path). Invalidate never revives it.
+                        // At +2000ms detach/reattach background_layers itself
+                        // (not blur_target, whose detach only triggered the
+                        // media rebuild) to force host recapture.
+                        // 2.2.0.12 local: detaching background_layers at
+                        // +2000ms also failed (2026-12-26 12:17 log rebound=true
+                        // at 16.969, background still pure black) and only
+                        // triggered the media plugin rebuild with a stale
+                        // source bitmap. Refresh only here; the stale-source
+                        // rebuild is media 1.4.2.35.
+                        if (gr != null) {
+                            if (gr.getVisibility() == View.INVISIBLE) {
+                                gr.setVisibility(View.VISIBLE);
+                            }
+                        }
+                        AmLog.i(TAG, "mv background refresh why=" + why + " +" + delay
+                                + "ms rebound=" + rebound + " " + before
+                                + " background_layers=" + (bl == null ? "null"
+                                        : bl.getVisibility() + "/" + bl.getAlpha() + "/"
+                                                + bl.getWidth() + "x" + bl.getHeight())
+                                + " key=" + mvSongKey(a));
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "mv background rebind FAILED why=" + why, t);
+                    }
+                }
+            }, delay);
+        }
+    }
+
+    /** 2.2.0.19 local: pass-through wrapper around the host listener. It only
+     *  timestamps frames, so the real freeze length shows up in the log. */
+    private static final class FrameTap
+            implements android.view.TextureView.SurfaceTextureListener {
+        private final android.view.TextureView.SurfaceTextureListener host;
+
+        FrameTap(android.view.TextureView.SurfaceTextureListener host) {
+            this.host = host;
+        }
+
+        public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture s, int w, int h) {
+            host.onSurfaceTextureAvailable(s, w, h);
+        }
+
+        public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture s, int w, int h) {
+            host.onSurfaceTextureSizeChanged(s, w, h);
+        }
+
+        public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture s) {
+            return host.onSurfaceTextureDestroyed(s);
+        }
+
+        public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture s) {
+            long now = SystemClock.uptimeMillis();
+            if (sMvFrameAt > 0 && now - sMvFrameAt > 200L) {
+                AmLog.i(TAG, "mv frame gap=" + (now - sMvFrameAt) + "ms");
+            }
+            sMvFrameAt = now;
+            sMvFrameSeq++;
+            host.onSurfaceTextureUpdated(s);
+        }
+    }
+
+    private static void tapMvFrames(View dec) {
+        try {
+            View v = findByIdName(dec, "video_surface");
+            if (!(v instanceof android.view.TextureView)) return;
+            android.view.TextureView tv = (android.view.TextureView) v;
+            android.view.TextureView.SurfaceTextureListener host =
+                    tv.getSurfaceTextureListener();
+            if (host == null || host instanceof FrameTap) return;
+            sMvFrameAt = SystemClock.uptimeMillis();
+            tv.setSurfaceTextureListener(new FrameTap(host));
+        } catch (Throwable t) {
+            AmLog.e(TAG, "mv frame tap FAILED", t);
+        }
+    }
+
+    private static void rebindMvSurface(final Activity a, final String why) {
+        if (a == null || a.getWindow() == null) return;
+        final String rk = mvSongKey(a);
+        // Mark synchronously so prewarm-ready does not schedule a second
+        // rebind while this one is still in its 250ms delay; rolled back
+        // below if the gate skips.
+        final String prevRebindKey = sLastMvRebindSongKey;
+        if (rk.length() > 0) sLastMvRebindSongKey = rk;
+        final View dec = a.getWindow().getDecorView();
+        if (dec == null) return;
+        final long schedAt = SystemClock.uptimeMillis();
+        // 2.2.0.21 local (ChatGPT A): postDelayed is not a guarantee;
+        // host RecyclerView first layout occupied the main thread and
+        // pushed the 50ms rebind to 178ms (2026-12-26 14:22 log).
+        // prewarm-ready now 0ms and scheduled before ipqAttach.
+        final long rebindDelay = "queue-close".equals(why) ? 250L
+                : "prewarm-ready".equals(why) ? 0L : 50L;
+        AmLog.i(TAG, "mv surface rebind sched why=" + why
+                + " delay=" + rebindDelay + " at=" + schedAt);
+        // 2.2.0.24 local: .23 log schedToRunMs=54 despite delay=0 and
+        // attachMs=1; the 0ms runnable still queued behind host traversal.
+        // Run prewarm-ready synchronously before ipqAttach so detach
+        // happens at schedule time; mask poll stays async.
+        Runnable rebindRun = new Runnable() {
+            public void run() {
+                try {
+                    AmLog.i(TAG, "mv surface rebind run why=" + why
+                            + " schedToRunMs="
+                            + (SystemClock.uptimeMillis() - schedAt));
+                    View v = findByIdName(dec, "video_surface");
+                    if (!(v instanceof android.view.TextureView)) {
+                        AmLog.i(TAG, "mv surface rebind skip why=" + why + " view=" + v);
+                        return;
+                    }
+                    final android.view.TextureView tv = (android.view.TextureView) v;
+                    if (!tv.isAvailable() || !(tv.getParent() instanceof ViewGroup)) {
+                        AmLog.i(TAG, "mv surface rebind skip why=" + why
+                                + " avail=" + tv.isAvailable() + " parent=" + tv.getParent());
+                        return;
+                    }
+                    // 2.2.0.10 local: video_surface is shared with motion
+                    // artwork (square 792x792, enter_full_screen hidden).
+                    // The queue-close rescue rebound exile's motion surface
+                    // (2026-12-26 log 12:10:43.960) and killed its producer:
+                    // static cover + mask flashes afterwards. Only rebind a
+                    // true MV surface: fullscreen button on screen or a wide
+                    // (16:9-ish) surface. Do not mark the song rebound on skip.
+                    View fsBtn = findByIdName(dec, "enter_full_screen");
+                    final boolean fsVis = viewOnScreen(fsBtn);
+                    boolean wide = tv.getHeight() > 0
+                            && tv.getWidth() > tv.getHeight() * 6 / 5;
+                    if (!fsVis && !wide) {
+                        if (rk.equals(sLastMvRebindSongKey)) {
+                            sLastMvRebindSongKey = prevRebindKey;
+                        }
+                        AmLog.i(TAG, "mv surface rebind skip why=" + why
+                                + " not-mv size=" + tv.getWidth() + "x" + tv.getHeight()
+                                + " fsVis=false key=" + rk);
+                        return;
+                    }
+                    // 2.2.0.19 local: a reused prewarm may not freeze at all.
+                    // Frames still arriving -> no detach, no mask.
+                    // 2.2.0.22 local: same check on prewarm-ready. .21 log
+                    // (2026-12-26 14:29:05): A-version scheduling worked
+                    // (schedToRunMs=50 vs 178ms in .20, detach at tap+224ms
+                    // vs +357ms) but tap->mask-restore was still 282ms:
+                    // prewarm creation ~131ms + synchronous ipqAttach ~48ms
+                    // blocking the 0ms runnable + detach/mask 57ms, and no
+                    // frame gap >200ms was logged (FrameTap installed at
+                    // queue tap), i.e. frames kept arriving through the
+                    // prewarm. If a frame arrived within 120ms the producer
+                    // is alive; skipping detach+mask saves that serial tail.
+                    // Roll the rebound key back so the queue-close rescue
+                    // can still rebind if the attach layout stops frames
+                    // after this check.
+                    tapMvFrames(dec);
+                    long frameAgeMs = SystemClock.uptimeMillis() - sMvFrameAt;
+                    // 2.2.0.26 local: .25 log (2026-12-26 14:42:21/27)
+                    // prewarm-ready frames-alive (age 64/100ms) skipped
+                    // detach, attach/layout then stopped frames, and the
+                    // 250ms fallback made gap 411/439ms -- worse than
+                    // .23 detach-immediately (gap 221ms). A newly created
+                    // prewarm always stops the producer; only reuse-open
+                    // may skip. Fallback below stays as dead-code safety
+                    // for reuse path changes.
+                    if ("reuse-open".equals(why)
+                            && sMvFrameAt > 0 && frameAgeMs < 120L) {
+                        if ("prewarm-ready".equals(why)
+                                && rk.equals(sLastMvRebindSongKey)) {
+                            sLastMvRebindSongKey = prevRebindKey;
+                        }
+                        AmLog.i(TAG, "mv surface rebind skip why=" + why
+                                + " frames-alive frameAgeMs=" + frameAgeMs);
+                        // 2.2.0.25 local: .24 log (2026-12-26 14:39:18)
+                        // frames-alive frameAgeMs=16 skipped detach, then
+                        // ipqAttach/layout stopped the producer: frame gap
+                        // 8226ms, frozen until queue-close rescue. The
+                        // check runs before attach, so "alive now" does
+                        // not mean "alive after layout". C-version
+                        // fallback: 250ms later, if the queue is still
+                        // open, same song, and no new frame arrived,
+                        // rebind once. If frames resumed, do nothing.
+                        if ("prewarm-ready".equals(why)) {
+                            final int seqAtSkip = sMvFrameSeq;
+                            final String keyAtSkip = rk;
+                            dec.postDelayed(new Runnable() {
+                                public void run() {
+                                    try {
+                                        if (!sQueueOpen) return;
+                                        if (sMvFrameSeq != seqAtSkip) {
+                                            AmLog.i(TAG, "mv prewarm-fallback"
+                                                    + " frames-resumed seq="
+                                                    + sMvFrameSeq);
+                                            return;
+                                        }
+                                        if (!keyAtSkip.equals(mvSongKey(a))) return;
+                                        AmLog.i(TAG, "mv prewarm-fallback"
+                                                + " no-frame-250ms rebind");
+                                        rebindMvSurface(a, "prewarm-fallback");
+                                    } catch (Throwable t) {
+                                        AmLog.e(TAG, "mv prewarm-fallback FAILED", t);
+                                    }
+                                }
+                            }, 250L);
+                        }
+                        return;
+                    }
+                    tapMvFrames(dec);
+                    final boolean tapped =
+                            tv.getSurfaceTextureListener() instanceof FrameTap;
+                    final int seq0 = sMvFrameSeq;
+                    // 2.2.0.8 local: mask the detach black frame with the
+                    // static artwork image until the surface is available.
+                    final View mask = findByIdName(dec, "artwork_image");
+                    final int maskVis = mask == null ? -1 : mask.getVisibility();
+                    final float maskAlpha = mask == null ? -1f : mask.getAlpha();
+                    // 2.2.0.12 local: masking with the static cover still
+                    // flashes a cover for ~157ms on first queue open
+                    // (2026-12-26 12:17:10 maskMs=157, user still saw it).
+                    // Mask with the last video frame instead: capture the
+                    // TextureView bitmap before detach and show that, so the
+                    // detach window looks like a brief freeze, not a cover.
+                    final android.graphics.drawable.Drawable[] maskOrig =
+                            new android.graphics.drawable.Drawable[1];
+                    final android.widget.ImageView.ScaleType[] maskScale =
+                            new android.widget.ImageView.ScaleType[1];
+                    final android.graphics.Bitmap[] maskFrame =
+                            new android.graphics.Bitmap[1];
+                    if (mask instanceof android.widget.ImageView) {
+                        try {
+                            // 2.2.0.15: quarter-size capture. Half size
+                            // still cost a visible hitch on queue open
+                            // (2026-12-26 13:20:25 first open: prewarm
+                            // commit + rebind + mask in one window, user
+                            // still saw stutter); the mask only covers
+                            // ~150ms, quarter res is indistinguishable.
+                            android.graphics.Bitmap frame = tv.getBitmap(
+                                    Math.max(2, tv.getWidth() / 4),
+                                    Math.max(2, tv.getHeight() / 4));
+                            if (frame != null && frame.getWidth() > 1
+                                    && frame.getHeight() > 1) {
+                                android.widget.ImageView miv =
+                                        (android.widget.ImageView) mask;
+                                maskOrig[0] = miv.getDrawable();
+                                maskScale[0] = miv.getScaleType();
+                                maskFrame[0] = frame;
+                                miv.setScaleType(
+                                        android.widget.ImageView.ScaleType.CENTER_CROP);
+                                miv.setImageBitmap(frame);
+                            }
+                        } catch (Throwable ignore) {}
+                    }
+                    if (mask != null) { mask.setVisibility(View.VISIBLE); mask.setAlpha(1f);
+                        // 2.2.0.9: artwork_image may sit below video_surface
+                        // in z-order; bring it front so the mask actually covers.
+                        try { mask.bringToFront(); } catch (Throwable ignore) {} }
+                    ViewGroup parent = (ViewGroup) tv.getParent();
+                    int idx = parent.indexOfChild(tv);
+                    ViewGroup.LayoutParams lp = tv.getLayoutParams();
+                    parent.removeView(tv);
+                    if (lp != null) parent.addView(tv, idx, lp);
+                    else parent.addView(tv, idx);
+                    parent.requestLayout();
+                    AmLog.i(TAG, "mv surface rebind why=" + why + " idx=" + idx
+                            + " availAfter=" + tv.isAvailable()
+                            + " size=" + tv.getWidth() + "x" + tv.getHeight());
+                    // 2.2.0.10 local: mask was held a fixed 600ms while the
+                    // surface was available again within ~100ms (2026-12-26
+                    // log: rebind 12:10:30.049, texAvail=true at +350ms
+                    // refresh 30.144, mask restored 30.661), so the first
+                    // queue open visibly turned the MV into the static cover.
+                    // Poll availability and drop the mask ~100ms after the
+                    // surface returns, capped at 600ms.
+                    final long maskStart = android.os.SystemClock.uptimeMillis();
+                    final Runnable[] maskPoll = new Runnable[1];
+                    maskPoll[0] = new Runnable() {
+                        public void run() {
+                          try {
+                            long elapsed = android.os.SystemClock.uptimeMillis() - maskStart;
+                            // 2.2.0.11 local: queue-switch to a new MV
+                            // leaves host crossfaded to the static cover
+                            // (2026-12-26 12:14 log: switch cardigan
+                            // vs alpha 0.31->0.00, img alpha 0.19->1.00;
+                            // queue-close rebind restored vs 792x444
+                            // alpha=1 but mask restore put img back to
+                            // its captured VISIBLE/1.0, covering the
+                            // video: screenshot static cover, MV "cannot
+                            // play"). Wait for the video layer itself to
+                            // be back at full alpha, then hide the cover
+                            // instead of restoring it visible.
+                            // 2.2.0.19 local: isAvailable() only means the new
+                            // SurfaceTexture exists; wait for its first frame.
+                            boolean videoBack = tv.isAvailable()
+                                    && tv.getVisibility() == View.VISIBLE
+                                    && tv.getAlpha() >= 0.99f
+                                    && (!tapped || sMvFrameSeq != seq0);
+                            if (!videoBack && elapsed < 600L) {
+                                dec.postDelayed(maskPoll[0], 16L);
+                                return;
+                            }
+                            boolean wideNow = tv.getHeight() > 0
+                                    && tv.getWidth() > tv.getHeight() * 6 / 5;
+                            boolean maskHiddenForMv = false;
+                            if (mask != null && maskVis >= 0) {
+                                if (tv.isAvailable() && (wideNow || fsVis)) {
+                                    if (tv.getAlpha() < 1f) tv.setAlpha(1f);
+                                    if (tv.getVisibility() != View.VISIBLE)
+                                        tv.setVisibility(View.VISIBLE);
+                                    mask.setVisibility(View.INVISIBLE);
+                                    mask.setAlpha(0f);
+                                    maskHiddenForMv = true;
+                                } else {
+                                    mask.setVisibility(maskVis);
+                                    mask.setAlpha(maskAlpha);
+                                }
+                            }
+                            if (maskFrame[0] != null
+                                    && mask instanceof android.widget.ImageView) {
+                                android.widget.ImageView miv =
+                                        (android.widget.ImageView) mask;
+                                try {
+                                    if (miv.getDrawable() instanceof
+                                            android.graphics.drawable.BitmapDrawable
+                                            && ((android.graphics.drawable.BitmapDrawable)
+                                                    miv.getDrawable()).getBitmap()
+                                                    == maskFrame[0]) {
+                                        miv.setImageDrawable(maskOrig[0]);
+                                    }
+                                    if (maskScale[0] != null)
+                                        miv.setScaleType(maskScale[0]);
+                                } catch (Throwable ignore) {}
+                                try { maskFrame[0].recycle(); } catch (Throwable ignore) {}
+                            }
+                            AmLog.i(TAG, "mv surface rebind check why=" + why
+                                    + " avail=" + tv.isAvailable()
+                                    + " vis=" + tv.getVisibility()
+                                    + " size=" + tv.getWidth() + "x" + tv.getHeight()
+                                    + " maskRestored=" + (mask != null)
+                                    + " maskHiddenForMv=" + maskHiddenForMv
+                                    + " maskMs=" + elapsed
+                                    + " maskFrame=" + (maskFrame[0] != null));
+                          } catch (Throwable t) {
+                            AmLog.e(TAG, "mask poll FAILED why=" + why, t);
+                          }
+                        }
+                    };
+                    dec.postDelayed(maskPoll[0], tapped ? 16L : 150L);
+                } catch (Throwable t) {
+                    AmLog.e(TAG, "mv surface rebind FAILED why=" + why, t);
+                }
+            }
+        };
+        // 2.2.0.25 local: revert .24 synchronous run. It checked
+        // frames-alive before ipqAttach (frameAgeMs=16, skip), then
+        // attach/layout stopped frames until queue-close (gap 8226ms).
+        // Back to A-version scheduling: delay=0 posted before attach,
+        // plus the 250ms no-frame fallback above.
+        dec.postDelayed(rebindRun, rebindDelay);
+    }
+
+    private static void refreshMvSurfaceAndBackground(final Activity a, final String why) {
+        if (a == null || a.getWindow() == null) return;
+        final View dec = a.getWindow().getDecorView();
+        if (dec == null) return;
+        long[] ds = new long[]{350L, 900L};
+        for (int i = 0; i < ds.length; i++) {
+            final long delay = ds[i];
+            dec.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        StringBuilder sb = new StringBuilder();
+                        String[] ids = new String[]{"video_surface", "artwork_image", "blur_target",
+                                "top_and_bottom_gradients", "player_container",
+                                "artwork_container"};
+                        for (int j = 0; j < ids.length; j++) {
+                            View v = findByIdName(dec, ids[j]);
+                            if (v == null) { sb.append(ids[j]).append("=null "); continue; }
+                            sb.append(ids[j]).append('=').append(v.getVisibility())
+                                    .append('/').append(v.getAlpha())
+                                    .append('/').append(v.getWidth()).append('x')
+                                    .append(v.getHeight()).append(' ');
+                            if (v instanceof android.view.TextureView) {
+                                android.view.TextureView tv =
+                                        (android.view.TextureView) v;
+                                sb.append("texAvail=").append(tv.isAvailable())
+                                        .append(' ');
+                            }
+                            // 2.2.0.14: no invalidate/requestLayout/
+                            // alpha pulse here: six full-screen layers
+                            // at +350/+900ms after every queue open/
+                            // close caused the reported ~2s MV frame
+                            // drop and never revived freeze/black bg.
+                        }
+                        forceSheetOpaque(dec);
+                        AmLog.i(TAG, "mv surface/bg refresh-light why=" + why + " +" + delay
+                                + "ms " + sb.toString().trim());
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "mv surface/bg refresh FAILED why=" + why, t);
+                    }
+                }
+            }, delay);
+        }
+    }
+
     private static void tuneLandscapeSpacing(Activity a, boolean land) {
         try {
             // 2.0.16：只在「横屏 + 真的在播放页」时才动底部间距。
             // 以前只要方向是横屏，在设置页/音质页/其他页面也会跑（哪怕视图树里刚好有同名 id），
             // 几何拿不到时还会走 dp 兜底去平移。锁死后非播放页一律不碰。
-            if (!land || a == null) return;
+            if (a == null) return;
+            if (!land) {
+                if (!sSpacingOrigTy.isEmpty() || sQProxyRef != null) {
+                    restorePortraitLayout("spacing-portrait");
+                }
+                return;
+            }
             if (!hasActivePlayerPage(a)) return;
+            // 2.2.0.2 local: multi-window geometry is not tablet geometry; spacing
+            // offsets computed from SongColumn misplace controls there. Skip them.
+            if (isMultiWindowMode(a)) {
+                if (!sSpacingOrigTy.isEmpty()) restorePortraitLayout("multiwindow");
+                return;
+            }
             View dec = a.getWindow().getDecorView();
             if (dec == null) return;
             int screenW = dec.getWidth() > 0 ? dec.getWidth()
@@ -2469,12 +3056,12 @@ public class LandscapeCore {
                 sAppliedVolumeDy = volumeDy;
                 if (controlHost != null) {
                     if (Math.abs(controlHost.getTranslationY() - controlDy) > 0.5f) {
-                        controlHost.setTranslationY(controlDy);
+                        applySpacingTy(controlHost, controlDy);
                     }
                 }
                 if (volume != null) {
                     if (Math.abs(volume.getTranslationY() - volumeDy) > 0.5f) {
-                        volume.setTranslationY(volumeDy);
+                        applySpacingTy(volume, volumeDy);
                     }
                 }
                 tunePlayRow(a, controlHost, rowDy, d);
@@ -2571,7 +3158,7 @@ public class LandscapeCore {
                 int[] vp = inWin(volume);
                 float dv = targetVolTop - vp[1];
                 if (Math.abs(dv) > 0.5f) {
-                    volume.setTranslationY(volume.getTranslationY() + dv);
+                    applySpacingTy(volume, volume.getTranslationY() + dv);
                     moved = true;
                 }
             }
@@ -2581,7 +3168,7 @@ public class LandscapeCore {
                 int[] p = inWin(v);
                 float dv = targetRowTop - p[1];
                 if (Math.abs(dv) > 0.5f) {
-                    v.setTranslationY(v.getTranslationY() + dv);
+                    applySpacingTy(v, v.getTranslationY() + dv);
                     moved = true;
                 }
             }
@@ -2625,7 +3212,7 @@ public class LandscapeCore {
             float lift = 0f;
             if (volBottom > dec.getHeight() - safeBottom) {
                 lift = volBottom - (dec.getHeight() - safeBottom);
-                volume.setTranslationY(volume.getTranslationY() - lift);
+                applySpacingTy(volume, volume.getTranslationY() - lift);
                 volTop -= lift;
             }
             java.util.ArrayList<View> rows = new java.util.ArrayList<View>();
@@ -2673,7 +3260,7 @@ public class LandscapeCore {
             if (deficit > 0.5f) {
                 for (int i = 0; i < rows.size(); i++) {
                     View v = rows.get(i);
-                    v.setTranslationY(v.getTranslationY() - deficit);
+                    applySpacingTy(v, v.getTranslationY() - deficit);
                 }
                 AmLog.i(TAG, "guard volume: lifted rows by " + deficit + "dp=" + (deficit / density)
                         + " rowBottom=" + rowBottom + " volTop=" + volTop
@@ -2705,7 +3292,7 @@ public class LandscapeCore {
                 if (ch.getWidth() > maxSize || ch.getHeight() > maxSize) continue;
                 if (Math.abs(ch.getTop() - beaconTop) > rowBand) continue;
                 if (Math.abs(ch.getTranslationY() - rowDy) > 0.5f) {
-                    ch.setTranslationY(rowDy);
+                    applySpacingTy(ch, rowDy);
                 }
             }
         } catch (Throwable t) {
@@ -2983,7 +3570,7 @@ public class LandscapeCore {
                 if (v.getWidth() <= 0 || v.getWidth() > maxSize) continue;
                 if (v.getHeight() <= 0 || v.getHeight() > maxSize) continue;
                 if (Math.abs(v.getTranslationY() - modeDy) > 0.5f) {
-                    v.setTranslationY(modeDy);
+                    applySpacingTy(v, modeDy);
                 }
             }
         } catch (Throwable t) {
@@ -3085,6 +3672,7 @@ public class LandscapeCore {
     private static java.lang.ref.WeakReference<View> sQProxyRef;
     private static java.lang.ref.WeakReference<View> sQBtnComment;
     private static java.lang.ref.WeakReference<View> sQBtnQueue;
+    private static java.lang.ref.WeakReference<View> sQGuardRef;
 
 
     /**
@@ -3281,6 +3869,45 @@ public class LandscapeCore {
             }
             int want = sIpqOn ? View.GONE : View.VISIBLE;
             if (proxy.getVisibility() != want) proxy.setVisibility(want);
+            // 2.2.0.12 local: with the queue panel open the proxy is GONE
+            // and the panel sits on the decor top layer, so tapping the
+            // queue button to close falls through to the panel row under
+            // it (2026-12-26 12:18:04 open on Nobody's Home, 12:18:05.892
+            // song back to cardigan, the previous/history-first row).
+            // Keep a guard over the button rect above the panel while open:
+            // taps there close the panel instead of hitting a row.
+            View guard = sQGuardRef == null ? null : sQGuardRef.get();
+            if (sIpqOn) {
+                if (guard == null || guard.getParent() != decor) {
+                    guard = new View(a);
+                    guard.setBackgroundColor(0x00000000);
+                    guard.setOnTouchListener(new View.OnTouchListener() {
+                        public boolean onTouch(View v, android.view.MotionEvent e) {
+                            return onProxyTouch(e);
+                        }
+                    });
+                    ((ViewGroup) decor).addView(guard,
+                            new android.widget.FrameLayout.LayoutParams(1, 1));
+                    sQGuardRef = new java.lang.ref.WeakReference<View>(guard);
+                    AmLog.i(TAG, "queue guard added above panel");
+                }
+                int[] pw = inWin(proxy);
+                android.view.ViewGroup.LayoutParams glp = guard.getLayoutParams();
+                if (glp instanceof android.view.ViewGroup.MarginLayoutParams) {
+                    android.view.ViewGroup.MarginLayoutParams mlp =
+                            (android.view.ViewGroup.MarginLayoutParams) glp;
+                    mlp.width = Math.max(1, proxy.getWidth());
+                    mlp.height = Math.max(1, proxy.getHeight());
+                    mlp.leftMargin = pw[0];
+                    mlp.topMargin = pw[1];
+                    guard.setLayoutParams(glp);
+                }
+                if (guard.getVisibility() != View.VISIBLE)
+                    guard.setVisibility(View.VISIBLE);
+                guard.bringToFront();
+            } else if (guard != null && guard.getVisibility() != View.GONE) {
+                guard.setVisibility(View.GONE);
+            }
             if (want == View.VISIBLE) {
                 // 日志证明了：退出队列后这两颗按钮是 enabled=false，所以物理点、performClick 全都白点。
                 // 谁把它关的不管，这里每帧把它撬回可用状态（只在状态变化时打日志，不刷屏）。
@@ -3537,6 +4164,8 @@ public class LandscapeCore {
             proxyPressUp();
             if (dx > 30 || dy > 30) return true;
             boolean right = proxyTargetAt(e.getX()) == (sQBtnQueue == null ? null : sQBtnQueue.get());
+            AmLog.i(TAG, "proxy tap right=" + right + " ipq=" + sIpqOn
+                    + " x=" + (int) e.getX() + " y=" + (int) e.getY());
             if (right) {
                 if (sIpqOn && !ipqAlive()) {
                     AmLog.i(TAG, "proxy tap: panel lost, reset then reopen");
@@ -3982,6 +4611,124 @@ public class LandscapeCore {
         return null;
     }
 
+    /** 2.2.0.3 local: snapshot enum fields on the shared player facade objects
+     *  (the same com.apple.* objects copyFacadeFields shares with the synthetic
+     *  queue fragment). Its onCreate flips e.g. qxf.a0 to QUEUE; on the MV page
+     *  the host then stops feeding the video TextureView (frame freezes while
+     *  the queue is still open, progress/lyrics keep moving). */
+    private static void snapshotFacadeEnums(Object parent, String why) {
+        try {
+            java.util.ArrayList<Object[]> snap = new java.util.ArrayList<Object[]>();
+            java.util.IdentityHashMap<Object, Boolean> seen =
+                    new java.util.IdentityHashMap<Object, Boolean>();
+            StringBuilder sb = new StringBuilder();
+            int facades = 0;
+            for (Class<?> k = parent.getClass(); k != null && k != Object.class;
+                    k = k.getSuperclass()) {
+                if (k.getName().startsWith("androidx.")) break;
+                for (Field f : k.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> t = f.getType();
+                    if (t.isPrimitive() || t.isArray()) continue;
+                    String tn = t.getName();
+                    // 2.2.0.4 local: 2.2.0.3 only looked at com.apple.* typed
+                    // fields and snapshot n=0 both times - the actual facades
+                    // are obfuscated host classes (qxf/dxf, held by both
+                    // PlayerMainFragment and the queue fragment base), so the
+                    // restore never ran. Take every host-object field instead.
+                    if (tn.startsWith("android.") || tn.startsWith("androidx.")
+                            || tn.startsWith("java.") || tn.startsWith("kotlin.")
+                            || tn.startsWith("com.google.")) continue;
+                    Object facade;
+                    try {
+                        f.setAccessible(true);
+                        facade = f.get(parent);
+                    } catch (Throwable ignore) { continue; }
+                    if (facade == null || seen.containsKey(facade)) continue;
+                    seen.put(facade, Boolean.TRUE);
+                    facades++;
+                    for (Class<?> fk = facade.getClass(); fk != null && fk != Object.class;
+                            fk = fk.getSuperclass()) {
+                        String fkn = fk.getName();
+                        if (fkn.startsWith("android.") || fkn.startsWith("androidx.")
+                                || fkn.startsWith("java.")) break;
+                        for (Field ef : fk.getDeclaredFields()) {
+                            if (Modifier.isStatic(ef.getModifiers())) continue;
+                            if (ef.getType().isArray()) continue;
+                            try {
+                                ef.setAccessible(true);
+                                Object v = ef.get(facade);
+                                snap.add(new Object[]{facade, ef, v});
+                            } catch (Throwable ignore) {}
+                        }
+                    }
+                    if (sb.length() < 220) {
+                        sb.append(f.getName()).append(':')
+                                .append(facade.getClass().getSimpleName()).append(' ');
+                    }
+                }
+            }
+            sFacadeEnumSnapshot = snap;
+            AmLog.i(TAG, "facade snapshot why=" + why + " facades=" + facades
+                    + " n=" + snap.size() + " " + sb.toString().trim());
+        } catch (Throwable t) {
+            AmLog.e(TAG, "facade snapshot FAILED why=" + why, t);
+        }
+    }
+
+    /** 2.2.0.4 local: restore only presentation-state fields (enum-typed,
+     *  the known a0 pane field, or SONG/QUEUE/LYRICS values); log every
+     *  changed field so a still-frozen MV tells us what else flipped. */
+    private static void restoreFacadeEnums(String why) {
+        try {
+            java.util.ArrayList<Object[]> snap = sFacadeEnumSnapshot;
+            if (snap == null || snap.isEmpty()) {
+                AmLog.i(TAG, "facade restore why=" + why + " snapshot empty");
+                return;
+            }
+            int changed = 0;
+            int restored = 0;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < snap.size(); i++) {
+                Object facade = snap.get(i)[0];
+                Field ef = (Field) snap.get(i)[1];
+                Object want = snap.get(i)[2];
+                try {
+                    ef.setAccessible(true);
+                    Object cur = ef.get(facade);
+                    boolean same = (cur == want)
+                            || (cur != null && want != null
+                                    && ef.getType().isPrimitive()
+                                    && cur.equals(want));
+                    if (same) continue;
+                    changed++;
+                    String curS = String.valueOf(cur);
+                    String wantS = String.valueOf(want);
+                    boolean paneLike = ef.getType().isEnum()
+                            || "a0".equals(ef.getName())
+                            || "SONG".equals(curS) || "QUEUE".equals(curS)
+                            || "LYRICS".equals(curS) || "SONG".equals(wantS)
+                            || "QUEUE".equals(wantS) || "LYRICS".equals(wantS);
+                    if (sb.length() < 400) {
+                        sb.append(facade.getClass().getSimpleName())
+                                .append('.').append(ef.getName())
+                                .append(' ').append(curS).append("->").append(wantS)
+                                .append(paneLike ? "(restore) " : "(keep) ");
+                    }
+                    if (paneLike) {
+                        ef.set(facade, want);
+                        restored++;
+                    }
+                } catch (Throwable ignore) {}
+            }
+            AmLog.i(TAG, "facade restore why=" + why + " changed=" + changed
+                    + " restored=" + restored
+                    + (changed > 0 ? " " + sb.toString().trim() : ""));
+        } catch (Throwable t) {
+            AmLog.e(TAG, "facade restore FAILED why=" + why, t);
+        }
+    }
+
     /** 造一个 FragmentTransaction：优先 androidx.fragment.app.a（BackStackRecord），
      *  它的公开构造器参数就是 FragmentManager；找不到就按形状找「单参构造器能接受 FM」的类。 */
     /** 提交事务。之前这里捡了「0 参返回 int」的第一个方法，实际命中的是 Object.hashCode()，
@@ -4329,6 +5076,8 @@ public class LandscapeCore {
             android.view.TextureView tv = vs instanceof android.view.TextureView
                     ? (android.view.TextureView) vs : null;
             android.view.TextureView.SurfaceTextureListener lst = tv != null ? tv.getSurfaceTextureListener() : null;
+            // 2.2.0.19 local: unwrap FrameTap so MV detection sees the host listener.
+            if (lst instanceof FrameTap) lst = ((FrameTap) lst).host;
             String lstCls = lst == null ? "-" : lst.getClass().getName();
             boolean p89 = lstCls.equals("defpackage.p89") || lstCls.endsWith(".p89");
             boolean avail = tv != null && tv.isAvailable();
@@ -5120,6 +5869,9 @@ public class LandscapeCore {
             // 队列 fragment 的基类链（…→ b → c）上挂着播放门面：c.a 是 Lqxf、c.b 是 Ldxf，
             // 正常由 PlayerMainFragment 注入（它自己也持有同类型字段）。手动 new 的实例这些字段是 null，
             // onCreate 里 `this.a.a0 = QUEUE` 会直接炸，视图也就永远出不来。按类型补上。
+            // 2.2.0.3 local: MV page only - snapshot shared facade state before the
+            // synthetic queue fragment's onCreate flips it to QUEUE.
+            if (mvPage) snapshotFacadeEnums(parent, "mv-prewarm");
             int copied = copyFacadeFields(parent, frag);
             AmLog.i(TAG, "prewarm: facade fields copied=" + copied);
 
@@ -5161,6 +5913,10 @@ public class LandscapeCore {
                 dropPrewarmFragment(); sPrewarmFailed = true; return;
             }
             sPrewarmFragRef = new java.lang.ref.WeakReference<Object>(frag);
+            // 2.2.0.3 local: onCreate already ran (sync commit); put the shared
+            // facade presentation state back so the host keeps feeding the MV
+            // TextureView while our queue panel is open.
+            if (mvPage) restoreFacadeEnums("mv-prewarm-committed");
             final Object fragForLog = frag;
             final Object fmForLog = fm;
             final Object txForLog = tx;
@@ -5427,6 +6183,14 @@ public class LandscapeCore {
                         int rows = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : 0;
                         AmLog.i(TAG, "prewarm: ready items=" + items + " adapter=" + hasAdapter(rv) + " rows=" + rows
                                 + " rv=" + rv.getWidth() + "x" + rv.getHeight());
+                        // 2.2.0.3 local: queue data is in; restore facade state again
+                        // in case async queue loading flipped it after commit.
+                        restoreFacadeEnums("prewarm-ready");
+                        // 2.2.0.19 local: the first check now runs 16ms after
+                        // commit, so keep one restore near the old 100ms point.
+                        if (sMvPrewarmOnDemand) root.postDelayed(new Runnable() {
+                            public void run() { restoreFacadeEnums("prewarm-ready-late"); }
+                        }, 100L);
                         AmLog.i(TAG, "prewarm: types " + typeRuns(rv));
                         AmLog.i(TAG, "prewarm: labels " + textsOf(root, 30));
                         return;
@@ -5440,7 +6204,7 @@ public class LandscapeCore {
                 }
                 waitPrewarmReady(root, tries + 1);
             }
-        }, 100);
+        }, sMvPrewarmOnDemand && tries == 0 ? 16L : 100L);
     }
 
     /** 销毁屏幕外的预热 fragment/容器。退出横屏时调用，避免下一次进入重复挂一份。 */
@@ -5646,6 +6410,19 @@ public class LandscapeCore {
         sPrewarmReady = false;
         sPrewarmUsed = false;
         sPrewarmDropIssued = false;
+        // 2.2.0.17 local: the already-rebound song identity is only valid
+        // for the current synthetic prewarm instance. 2026-12-26 13:44 log:
+        // queue-close rebound Don't Tell Me (19.253), fullscreen exit dropped
+        // the prewarm (25.455), reopening created a NEW synthetic fragment
+        // (29.427) which froze the MV again, but queue-open/prewarm-ready/
+        // queue-close all skipped as already-rebound and it stayed frozen
+        // until landscape exit. Reset identity when the prewarm is dropped
+        // so the next creation rebinds once at prewarm-ready.
+        if (sLastMvRebindSongKey.length() > 0) {
+            AmLog.i(TAG, "mv rebind identity reset why=prewarm-dropped last="
+                    + sLastMvRebindSongKey);
+            sLastMvRebindSongKey = "";
+        }
     }
 
     /** 预热根只在“屏幕外、alpha 0.01”时应该存在；队列关闭/挂载完成后必须 INVISIBLE，
@@ -5693,8 +6470,14 @@ public class LandscapeCore {
                     sIpqRvLp = rv.getLayoutParams();
                     op.removeView(rv);
                 }
+                int colW = col.getWidth();
+                AmLog.i(TAG, "ipq: rv pre-attach size=" + rv.getWidth() + "x" + rv.getHeight()
+                        + " measured=" + rv.getMeasuredWidth() + "x" + rv.getMeasuredHeight()
+                        + " layoutReq=" + rv.isLayoutRequested()
+                        + " kids=" + (rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : -1)
+                        + " col=" + colW + "x" + col.getHeight());
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                        colW > 0 ? colW : android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
                 ipqRemovePlaceholderWhenReady(col, rv, dec);
                 hideFloatButtons(dec);
                 AmLog.i(TAG, "ipq: rv re-attached");
@@ -7545,10 +8328,16 @@ public class LandscapeCore {
             if (sMvPrewarmOnDemand) {
                 AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=true");
             }
+            // 2.2.0.21 local (ChatGPT A): schedule rebind before attach
+            // so its 0ms runnable is queued ahead of the host queue
+            // RecyclerView first-layout work ipqAttach triggers.
+            if (sMvPrewarmOnDemand) maybeRebindOnMvQueueOpen(a, "prewarm-ready");
             ipqAttach(a, token);
             return;
         }
-        if (sMvPrewarmOnDemand && !sIpqMvNativeOpen && (sPrewarmFailed || tries >= 30)) {
+        // 2.2.0.19 local: MV polls every 16ms now, so time out by clock.
+        long waited = SystemClock.uptimeMillis() - sIpqOpenAt;
+        if (sMvPrewarmOnDemand && !sIpqMvNativeOpen && (sPrewarmFailed || waited >= 3000L)) {
             ipqMvFallbackToNative(a, token,
                     "on-demand prewarm failed tries=" + tries + " failed=" + sPrewarmFailed);
             return;
@@ -7568,7 +8357,7 @@ public class LandscapeCore {
             }, 160L);
             return;
         }
-        if (sPrewarmFailed || tries >= 90) {
+        if (sPrewarmFailed || waited >= 9000L) {
             // 预热彻底失败：面板留着显示错误，不要“点了没反应”直接消失。
             AmLog.i(TAG, "ipq: prewarm failed while waiting tries=" + tries
                     + " failed=" + sPrewarmFailed + " retries=" + sIpqPrewarmRetries);
@@ -7577,7 +8366,7 @@ public class LandscapeCore {
         }
         dec.postDelayed(new Runnable() {
             public void run() { ipqAwaitPrewarm(a, token, dec, tries + 1); }
-        }, 100L);
+        }, sMvPrewarmOnDemand ? 16L : 100L);
     }
 
     
@@ -8422,21 +9211,37 @@ public class LandscapeCore {
                 && preRootAlive;
         sIpqRepairs = 0;
         sIpqPrewarmWait = false;
+        boolean mvExplicitEarly = isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null;
+        if (mvExplicitEarly) tapMvFrames(ipqDecor);
+        if (mvExplicitEarly && sIpqPrewarmUsed) {
+            // 2.2.0.6 local: reuse the kept synthetic prewarm (no new fragment
+            // lifecycle near the video surface on second open). Native-first
+            // (.5) was worse: captured rv items=0 three times, list never
+            // loaded, lyrics translation torn, MV vanished on repeat opens.
+            sMvPrewarmOnDemand = true;
+            AmLog.i(TAG, "ipq: mv explicit open -> reuse kept synthetic prewarm (2.2.0.6)");
+        }
         if (!sIpqPrewarmUsed) {
-            boolean mvExplicit = isFullScreenVideoActivity(a) || mvPlaybackMarker(a) != null;
+            boolean mvExplicit = mvExplicitEarly;
             if (mvExplicit) {
-                // 2.1.8-2113：MV/全屏页显式点队列直接走 2.1.7 的 amland_prewarm 离屏
-                // 合成队列路径，不切宿主 pane、不动 player_fragments_host 里的当前片段、
-                // 不触发 AM++ 转场。只有这条按需预热真的失败时，才兜底原生 QUEUE pane。
+                // 2.2.0.6 local: MV/fullscreen explicit queue goes on-demand
+                // synthetic prewarm FIRST again. .5 native-first evidence
+                // (10:48:57/10:49:04/10:49:07): QUEUE request ok but captured
+                // rv items=0/rv=1679x0/labels empty every time (shell GONE +
+                // SONG restore ~150ms later, before host adapter populates),
+                // panel stuck on loading, flash + lyrics translation lost,
+                // MV vanished on repeat opens, queue root kept GONE poisoned
+                // later opens. Synthetic prewarm (.4) at least gave items=21,
+                // lyrics intact, freeze only, exit-landscape recovered.
+                // Native remains only as fallback if prewarm truly fails
+                // (ipqMvFallbackToNative via ipqAwaitPrewarm).
                 sMvPrewarmOnDemand = true;
                 sMvPrewarmFailedToNative = false;
                 sIpqPrewarmWait = true;
-                if (sPrewarmRootRef == null || sPrewarmRootRef.get() == null) {
-                    ipqDecor.post(new Runnable() {
-                        public void run() { prewarmQueue(a, true); }
-                    });
-                }
-                AmLog.i(TAG, "ipq: MV/fullscreen explicit open -> on-demand prewarm (host pane untouched)");
+                AmLog.i(TAG, "ipq: MV/fullscreen explicit open -> on-demand prewarm first (2.2.0.6)");
+                ipqDecor.post(new Runnable() {
+                    public void run() { prewarmQueue(a, true); }
+                });
             } else {
                 // 预热还没就绪也不要退回 AM QUEUE pane。先让我们的面板开出来，
                 // AM 左栏保持 SONG 活着，等预热列表长出来再挂进去。
@@ -8490,6 +9295,16 @@ public class LandscapeCore {
                 AmLog.i(TAG, "ipq: fast open (no AM pane switch) prewarm=false");
             }
             ipqOpenFast(a, sIpqOpenToken);
+            if (mvExplicitEarly && sIpqPrewarmWait && !sIpqPrewarmUsed) {
+                // 2.2.0.17 local: a NEW synthetic prewarm is about to be
+                // created; scheduling the rebind here (250ms delay) races
+                // its creation and, combined with the identity reset on
+                // prewarm drop, would double-detach at prewarm-ready.
+                // Defer to the prewarm-ready call, after creation.
+                AmLog.i(TAG, "mv queue-open rebind defer why=reuse-open prewarm-pending");
+            } else if (mvExplicitEarly) {
+                maybeRebindOnMvQueueOpen(a, "reuse-open");
+            }
             return;
         }
         if (sIpqMvNativeOpen) {
@@ -8697,6 +9512,11 @@ public class LandscapeCore {
                     AmLog.i(TAG, "rebuild: re-attach used=" + sIpqPrewarmUsed
                             + " ready=" + sPrewarmReady);
                     ipqAttach(act, token);
+                    // 2.2.0.17 local: rebuild created a new synthetic
+                    // prewarm; same freeze risk as on-demand creation.
+                    if (sMvPrewarmOnDemand) {
+                        maybeRebindOnMvQueueOpen(act, "rebuild-attach");
+                    }
                 }
             }, 500L);
         } catch (Throwable t) {
@@ -8705,6 +9525,7 @@ public class LandscapeCore {
     }
 
     private static void ipqAttach(final Activity a, final int token) {
+        final long attachT0 = SystemClock.uptimeMillis();
         if (token != sIpqOpenToken || !sIpqOn) return;
         final Activity act = a == null ? sActivity : a;
         if (act == null) { sIpqOn = false; return; }
@@ -8825,8 +9646,12 @@ public class LandscapeCore {
                     return;
                 }
                 rv.setBackgroundColor(0x00000000);
+                int colW = col.getWidth();
+                AmLog.i(TAG, "ipq: rv pre-attach size=" + rv.getWidth() + "x" + rv.getHeight()
+                        + " kids=" + (rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : -1)
+                        + " col=" + colW + "x" + col.getHeight());
                 col.addView(rv, new android.widget.LinearLayout.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                        colW > 0 ? colW : android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
                 // 「历史记录 / 清除」这条是吸顶条，在 RecyclerView 外面（fragment 根视图的
                 // sticky_header_container 里），只搬列表就会把它丢掉。一起搬到列表上面。
                 try {
@@ -8909,11 +9734,21 @@ public class LandscapeCore {
                             }
                             int avail = ch - top;
                             if (avail <= 0) avail = ch;
+                            if (rvFix.getWidth() == cw && rvFix.getTop() == top
+                                    && rvFix.getHeight() > 0 && !rvFix.isLayoutRequested()) {
+                                AmLog.i(TAG, "ipq: rv remeasure skipped size=" + cw + "x"
+                                        + rvFix.getHeight() + " top=" + top);
+                                return;
+                            }
+                            long mT0 = SystemClock.uptimeMillis();
                             rvFix.measure(View.MeasureSpec.makeMeasureSpec(cw, View.MeasureSpec.EXACTLY),
                                     View.MeasureSpec.makeMeasureSpec(avail, View.MeasureSpec.AT_MOST));
                             rvFix.layout(0, top, cw, top + rvFix.getMeasuredHeight());
                             AmLog.i(TAG, "ipq: rv remeasured " + rvFix.getWidth() + "x" + rvFix.getHeight()
-                                    + " top=" + top + " col=" + cw + "x" + ch);
+                                    + " top=" + top + " col=" + cw + "x" + ch
+                                    + " measureMs=" + (SystemClock.uptimeMillis() - mT0)
+                                    + " kids=" + (rvFix instanceof ViewGroup
+                                    ? ((ViewGroup) rvFix).getChildCount() : -1));
                             AmLog.i(TAG, "ipq: labels now " + textsOf(rvFix, 24));
                         } catch (Throwable t) {
                             AmLog.i(TAG, "ipq: remeasure failed " + t);
@@ -8926,7 +9761,10 @@ public class LandscapeCore {
             try {
                 rv.setVisibility(View.VISIBLE);
                 Object ad = rv.getClass().getMethod("getAdapter").invoke(rv);
-                if (ad != null) {
+                int rvKids = rv instanceof ViewGroup ? ((ViewGroup) rv).getChildCount() : -1;
+                if (ad != null && rvKids > 0) {
+                    AmLog.i(TAG, "ipq: rv adapter rebound skipped kids=" + rvKids);
+                } else if (ad != null) {
                     Class<?> adCls = Class.forName(
                             "androidx.recyclerview.widget.RecyclerView$Adapter",
                             false, rv.getClass().getClassLoader());
@@ -8942,7 +9780,9 @@ public class LandscapeCore {
 
             // 列表抢到手后不要立刻切 SONG：冷启动首开会打断队列页的首次布局/图片绑定。
             // 等侧栏里真的长出第一行再切，等待期间由全屏快照 + 占位字撑住。
-            AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight());
+            AmLog.i(TAG, "ipq: rv attached " + rv.getWidth() + "x" + rv.getHeight()
+                    + " attachMs=" + (SystemClock.uptimeMillis() - attachT0)
+                    + " layoutReq=" + rv.isLayoutRequested());
             if (!sIpqPrewarmUsed && sIpqMvNativeOpen) {
                 sIpqMvNativeAttachDone = true;
                 ipqMvSuppressQueueShell(act, dec, col, "capture");
@@ -9540,11 +10380,26 @@ public class LandscapeCore {
             ipqHideQueueRoot(decNow);
             ipqMvStopSuppress();
             if (wasMvOnDemand && !wasMvNative) {
-                // MV 页的按需预热用完即回收，别把 amland_prewarm 合成 fragment 留到下一次播放/封面周期。
-                try { dropPrewarmFragment(); } catch (Throwable ignore) {}
-                sPrewarmReady = false;
-                sPrewarmFailed = false;
-                AmLog.i(TAG, "ipq: mv on-demand prewarm released on close");
+                // 2.2.0.3 local: recording analysis showed the MV frame already
+                // froze while the queue was OPEN (same frame at open+0s..close),
+                // so the 2.2.0.2 deferred drop after close could not help. Keep
+                // the hidden synthetic fragment until landscape exit (forcePortrait
+                // drops it) to avoid extra fragment transactions near the surface,
+                // restore facade state, and nudge the surface.
+                ++sMvPrewarmDropToken;
+                restoreFacadeEnums("mv-queue-close");
+                refreshMvSurfaceAndBackground(sActivity, "queue-close");
+                // 2.2.0.8 local: queue-open-first already rebound this song;
+                // rebinding again on every close flashes a black frame and
+                // detaches motion-artwork surfaces of ordinary songs. Only
+                // rescue on close when this song was never rebound.
+                String closeKey = mvSongKey(sActivity);
+                if (closeKey.length() > 0 && closeKey.equals(sLastMvRebindSongKey)) {
+                    AmLog.i(TAG, "mv surface rebind skip why=queue-close already-rebound key=" + closeKey);
+                } else {
+                    rebindMvSurface(sActivity, "queue-close");
+                }
+                AmLog.i(TAG, "ipq: mv on-demand prewarm kept hidden until landscape exit");
             }
             restoreFloatButtons();
             ensureTapProxy(sActivity);
@@ -9708,6 +10563,11 @@ public class LandscapeCore {
     private static float sAppliedControlDy = Float.MIN_VALUE;
     private static float sAppliedVolumeDy = Float.MIN_VALUE;
     private static java.lang.ref.WeakReference<View> sRightQueueRef;
+    // 2.2.0.2 local: remember every view spacing code translates so portrait can undo it
+    // (multi-window rotation does not recreate the Activity, so translations survive).
+    private static final java.util.WeakHashMap<View, Float> sSpacingOrigTy =
+            new java.util.WeakHashMap<View, Float>();
+    private static int sMvPrewarmDropToken;
 
     private static void logCfgOnce(Activity activity) {
         try {
@@ -9894,6 +10754,48 @@ public class LandscapeCore {
         boolean fullVideo = isFullScreenVideoActivity(activity);
         boolean keepContext = shouldKeepLandscapeContext(activity);
         boolean mvLandscape = mvPage && (sWant || mode()) && isLandscapeScreen(activity);
+        if (mvLandscape) {
+            // 2.2.0.11 local: stuck-cover guard. After a queue switch the
+            // host can finish its crossfade to the static cover while the
+            // wide video surface is available at full alpha underneath
+            // (12:14 screenshot: cover + grey side bars, MV not playing).
+            // Both layers at full alpha means the crossfade is over and
+            // the cover is simply stuck on top; hide it. Intermediate
+            // alphas (real crossfade) are left alone.
+            try {
+                View decMv = activity.getWindow() == null ? null
+                        : activity.getWindow().getDecorView();
+                View vsMv = findByIdName(decMv, "video_surface");
+                View imgMv = findByIdName(decMv, "artwork_image");
+                if (vsMv instanceof android.view.TextureView && imgMv != null) {
+                    android.view.TextureView tvMv =
+                            (android.view.TextureView) vsMv;
+                    boolean wideMv = tvMv.getHeight() > 0
+                            && tvMv.getWidth() > tvMv.getHeight() * 6 / 5;
+                    if (wideMv && tvMv.isAvailable()
+                            && tvMv.getVisibility() == View.VISIBLE
+                            && tvMv.getAlpha() >= 0.99f
+                            && imgMv.getVisibility() == View.VISIBLE
+                            && imgMv.getAlpha() >= 0.99f) {
+                        imgMv.setVisibility(View.INVISIBLE);
+                        imgMv.setAlpha(0f);
+                        AmLog.i(TAG, "mv stuck cover hidden size="
+                                + tvMv.getWidth() + "x" + tvMv.getHeight()
+                                + " key=" + mvSongKey(activity));
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
+            String mvKey = mvSongKey(activity);
+            if (mvKey.length() > 0 && !mvKey.equals(sLastMvLandscapeSongKey)) {
+                String prevMvKey = sLastMvLandscapeSongKey;
+                sLastMvLandscapeSongKey = mvKey;
+                AmLog.i(TAG, "tick: mv landscape song key " + prevMvKey + " -> " + mvKey);
+                if (prevMvKey.length() > 0) {
+                    rebindMvBackground(activity, "track-change");
+                }
+            }
+        }
         boolean inPlayer = (playerVisible && isPlayerState(readState)) || lyricsPage || mvPage;
         boolean playerCtx = (playerPage && playerVisible) || lyricsPage;
         if (lyricsPage != sLastLyricsPageActive) {
@@ -10827,6 +11729,53 @@ public class LandscapeCore {
                 public void run() { forceSheetOpaque(fa.getWindow().getDecorView()); }
             }, ds[i]);
         }
+        // 2.2.0.2 local: re-entering landscape after leaving the player sometimes
+        // left a pure-black background (host blur layer never redrawn).
+        refreshMvSurfaceAndBackground(fa, "landscape-entry");
+        // 2.2.0.4 local: small-window MV was already frozen before the
+        // multi-window recreate (video_surface alpha=0/avail=0 at +350ms,
+        // recreate at +700ms), and the +900ms refresh still showed the
+        // static artwork covering. Keep the recreate (it fixed black bg
+        // and portrait disorder) and add later refresh passes against the
+        // then-current Activity so the rebuilt surface gets nudged again.
+        if (multiWin) {
+            long[] lateDs = new long[]{1800L, 2800L};
+            for (int i = 0; i < lateDs.length; i++) {
+                sHandler.postDelayed(new Runnable() {
+                    public void run() {
+                        Activity cur = sActivity;
+                        if (cur != null && sWant) {
+                            refreshMvSurfaceAndBackground(cur, "multiwindow-late");
+                        }
+                    }
+                }, lateDs[i]);
+            }
+        }
+        // 2.2.0.3 local: multi-window rotation does not recreate the Activity, so
+        // the host tablet layout/blur background built for the portrait window is
+        // stretched into the landscape window (pure-black bg, cropped MV). Recreate
+        // once per multi-window landscape entry, after bounds settle, to mimic the
+        // full-screen rotation rebuild. Guarded so re-ensure calls cannot loop.
+        if (multiWin && !sMultiLandRecreated && decor != null) {
+            decor.postDelayed(new Runnable() {
+                public void run() {
+                    try {
+                        if (!sWant || sMultiLandRecreated) return;
+                        if (fa.isFinishing()
+                                || (Build.VERSION.SDK_INT >= 17 && fa.isDestroyed())) return;
+                        if (!isMultiWindowMode(fa)) return;
+                        long now = SystemClock.uptimeMillis();
+                        if (now - sLastMultiRecreateAtMs < 3000L) return;
+                        sMultiLandRecreated = true;
+                        sLastMultiRecreateAtMs = now;
+                        AmLog.i(TAG, "multi-window landscape -> recreate activity (rebuild layout/bg)");
+                        fa.recreate();
+                    } catch (Throwable t) {
+                        AmLog.e(TAG, "multi-window landscape recreate FAILED", t);
+                    }
+                }
+            }, 700L);
+        }
     }
 
     public static void forcePortrait(final Activity a) {
@@ -10888,11 +11837,59 @@ public class LandscapeCore {
                         sRestoring = false;
                     }
                     AmLog.i(TAG, "forcePortrait applied req=PORTRAIT ipqOn=" + sIpqOn);
+                    restorePortraitLayout("forcePortrait");
                     sAppliedLandscape = false;
+                    // 2.2.0.3 local: leaving multi-window landscape also needs a
+                    // rebuild - 2.2.0.2 proved translations/proxy were not the
+                    // disorder (tyRestored=0, proxy removed, still disordered);
+                    // the host tablet layout survives because nothing recreates.
+                    if (fromLandscape && isMultiWindowMode(a)) {
+                        final View decP = a.getWindow() == null ? null
+                                : a.getWindow().getDecorView();
+                        if (decP != null) {
+    decP.postDelayed(new Runnable() {
+                                public void run() {
+                                    try {
+                                        if (sWant) return;
+                                        if (a.isFinishing() || (Build.VERSION.SDK_INT >= 17
+                                                && a.isDestroyed())) return;
+                                        long now = SystemClock.uptimeMillis();
+                                        long wait = 3000L - (now - sLastMultiRecreateAtMs);
+                                        if (wait > 0L) {
+                                            // 2.2.0.16 local: swipe-down exit from
+                                            // small-window landscape ~2.3s after the
+                                            // landscape recreate hit this 3s throttle
+                                            // and the portrait rebuild was silently
+                                            // dropped (2026-12-26 13:36:03.636 land
+                                            // recreate, 13:36:05.901 portrait applied,
+                                            // no portrait recreate; portrait window
+                                            // kept landscape button positions).
+                                            // Defer past the throttle instead of
+                                            // dropping; menu exit (>3s) unchanged.
+                                            AmLog.i(TAG, "multi-window portrait recreate deferred wait=" + wait);
+                                            decP.postDelayed(this, wait + 100L);
+                                            return;
+                                        }
+                                        sLastMultiRecreateAtMs = now;
+                                        sMultiLandRecreated = false;
+                                        AmLog.i(TAG, "multi-window portrait -> recreate activity (rebuild layout)");
+                                        a.recreate();
+                                    } catch (Throwable t) {
+                                        AmLog.e(TAG, "multi-window portrait recreate FAILED", t);
+                                    }
+                                }
+                            }, 500L);
+                        }
+                    } else {
+                        sMultiLandRecreated = false;
+                    }
                     if (!fromLandscape) {
                         clearRotationSnapshot();
                         clearRotationCover();
                     }
+                    // 2.2.0.3 local: final facade restore before dropping the
+                    // kept MV queue fragment on landscape exit.
+                    restoreFacadeEnums("forcePortrait");
                     if (!sIpqOn) dropPrewarmFragment();
                     sPrewarmFailed = false;
                 } catch (Throwable t) {
@@ -12065,13 +13062,23 @@ public class LandscapeCore {
                     }
                     if (sFrostPendingAt > 0) {
                         long age = now - sFrostPendingAt;
-                        if (age >= 160L) {
+                        // 2.2.0.18 local: applyFrostedPanel walks the decor tree
+                        // (frostedKey/frostSource DFS). The MV rebind mask swaps
+                        // artwork_image's drawable twice, which trips this poll
+                        // even though the material key is unchanged; retrying
+                        // every 120ms until the 1200ms give-up stacked ~9 tree
+                        // walks on the main thread (~1.5s stutter, 2026-12-26).
+                        // Settle immediately when the applied key is already
+                        // current, and back off failed attempts to 400ms.
+                        if (age >= 160L && now - sFrostLastTryAt >= 400L) {
+                            sFrostLastTryAt = now;
                             String before = sFrostApplyKey;
                             float d = a.getResources().getDisplayMetrics().density;
                             boolean ok = applyFrostedPanel(ov, a, 24f * d, d);
-                            if (ok && !before.equals(sFrostApplyKey)) {
+                            if (ok) {
                                 sFrostPendingAt = 0;
-                                AmLog.i(TAG, "ipq: frosted switched (artwork changed) lag=" + age + "ms");
+                                AmLog.i(TAG, "ipq: frosted switched (artwork changed) lag=" + age
+                                        + "ms settled=" + before.equals(sFrostApplyKey));
                             } else if (age > 1200L) {
                                 // 封面始终没到位（比如纯色封面取不到位图），放弃这一轮，别再空转。
                                 sFrostPendingAt = 0;
